@@ -18,7 +18,7 @@
 | --- | --- |
 | hive_page、hive_entry、hive_front | panel.jsx 在 DSH 侧栏提供蜂巢、群、动态、设备以及未读状态。已打开的群随新记录标为已读。未挂接手机前台和通知系统。 |
 | hive_key、hive_panel | 点击地图成员看所在群和近期活动，再次点击进入关联群。可从处理详情打开 DSH 已收录的原会话，其他工具按各自接口预览。未接管宿主全局对话顶栏或返回栈。 |
-| hive_layout、hive_map、hive_motion | geometry.js 和 model.js 移植六边形网格、设备连线、进度和忙碌状态。同一工具在不同群并发时分格。动态可定位工作中的成员。未逐帧移植消息沿蜂窝飞行、设备光晕和全部触摸动画。 |
+| hive_layout、hive_map、hive_motion | geometry.js、model.js、motion.js 与 hive-map.jsx 移植六边形网格、设备光晕与连线、进度水波、忙碌光环、消息沿蜂窝间隙飞行拖尾、抵达涟漪、跨设备连线加热、同群协作虚线与浮动消息气泡。同一工具在不同群并发时分格。动态可定位工作中的成员。保留 `prefers-reduced-motion` 静默降级。 |
 | hive_timeline、hive_bits、hive_doing | 最近一小时可拖动回放。model.js 直接用上游 RoomLog 按当时已发生的变更重建各轮看板。合并同任务的认领和完成动态。忙碌时显示工具状态或主机报告的无动静时长。未记录的历史工具现场无法还原。 |
 | new_room_sheet、hive_mode_badge | 支持分工、各自作答、指定先开始的成员、选择已连接设备的成员及可用权限。Swarm 另有只建项目、模型及推理等级。受支持的工具和授权模式取决于本机适配器。 |
 | room_page、room_dock、room_live | 桌面常驻看板与输入区上方的工作条并列。展开可看耗时、步骤、在本页观察到的前两次动作并进入成员详情。可暂停全群。窄窗上下排列，未照搬移动版双卡滑动。 |

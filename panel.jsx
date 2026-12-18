@@ -6,7 +6,7 @@ import * as React from 'react'
 import {modelText,ModelPicker,Defaults,Summary,Mode,Member,Assign,Files,Network,download,modeTitle} from './controls.jsx'
 import css from './panel.css'
 import {aid,name,initialMembers,clock,ago,rewind,pending,busy,activity,visibleEvents,holding,scene} from './model.js'
-import {layout} from './geometry.js'
+import {HiveCanvas} from './hive-map.jsx'
 const {useEffect,useLayoutEffect,useMemo,useRef,useState}=React
 const paths={
   hive:'M9 9 12 7l3 2v4l-3 2-3-2zM12 15v2H6m6 0h6M12 7V5M6 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0m16 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0M14 4a2 2 0 1 1-4 0 2 2 0 1 1 4 0M9 10 6 8m0-1a2 2 0 1 1-4 0 2 2 0 1 1 4 0m9 3 3-2m4-1a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
@@ -28,11 +28,6 @@ function Btn({k,title,size,...rest}){return <button aria-label={title} title={ti
 function A({id,size=19,plain=false}){
   const [abbr,tone]=({dsh:['D','#2458c6'],codex:['C','#157466'],claude:['Cl','#ae532e'],agy:['A','#6949ba'],pi:['π','#1c6283'],workbuddy:['W','#9b5618']})[aid(id)]||[]
   return <span aria-hidden="true" className={'go-av'+(plain?' bare':'')} style={{width:size,height:size,background:tone,color:abbr?'white':undefined,fontSize:size*.55,fontWeight:700}}>{abbr||<I k="user" size={size*.86}/>}</span>
-}
-const useBox=()=>{
-  const ref=useRef(null),[box,set]=useState({width:345,height:630})
-  useLayoutEffect(()=>{const ro=new ResizeObserver(([entry])=>set(entry.contentRect));ro.observe(ref.current);return()=>ro.disconnect()},[])
-  return [ref,box]
 }
 function Meter({tasks}){
   if(!tasks.length)return null
@@ -68,41 +63,14 @@ function Timeline({events,now,head,setHead}){
     </div>
   </div>
 }
-function Honey({devices,rows,allEvents,rooms,enter,now,head,setHead,newGroup,pick,setPick}){
-  const [ref,{width:w,height:h}]=useBox()
-  const geometryKey=devices.map(d=>d.cells.length).join(',')
-  const model=useMemo(()=>layout(w,h,devices),[w,h,geometryKey])
-  const selected=pick?devices[pick.d]?.cells[pick.i]:null
+function Honey({devices,rows,allEvents,rooms,enter,now,head,setHead,newGroup,pick,setPick,theme}){
+  const selected=pick&&pick.i!=null?devices[pick.d]?.cells[pick.i]:null
   const device=pick&&devices[pick.d]
   const related=selected?.room?rooms.find(r=>r.id===selected.room):null
   const target=selected?.catalogId||selected?.agent
   const close=()=>setPick(null)
   return <div className="go-center">
-    <div ref={ref} className="go-map" onClick={close}>
-      <svg width="100%" height="100%" className="go-net" aria-hidden="true">
-        {model.ghosts.map((g,i)=><path key={i} d={model.hex} transform={'translate('+g.x+' '+g.y+')'} opacity={g.fade} fill="none" stroke="var(--net)" strokeWidth=".85"/>)}
-        {model.link&&<path d={model.link} stroke="var(--blue)" opacity=".23" strokeWidth="2.2" fill="none"/>}
-        {model.link&&head>0&&<path d={model.link} stroke="var(--gold)" strokeWidth="2.25" fill="none" strokeDasharray="3 10" strokeLinecap="round" className="pulse"/>}
-      </svg>
-      {model.groups.map(({cells,x,y},d)=>{
-        const dev=devices[d],n=dev.cells.filter(c=>c.busy).length
-        return <React.Fragment key={d}>
-          {cells.map(({x,y},i)=>{
-            const c=dev.cells[i],r=model.r,hot=c.busy,task=c.task,is=pick&&pick.d===d&&pick.i===i,progress=task?.step/(task?.steps?.length||1)||0
-            const title=name(c.agent)+' · '+dev.label+ (c.room?' · '+rooms.find(item=>item.id===c.room)?.title:'')+(task?' · '+task.title:'')
-            return <button key={i} className={'go-cell'+(hot?' hot':'')+(is?' picked':'')} aria-label={title} title={title}
-              onClick={e=>{e.stopPropagation();if(is&&related)enter(related.id);else setPick(is?null:{d,i})}} style={{left:x,top:y,width:2*r,height:2*r,opacity:selected&&!is?.51:1}}>
-              <svg className="go-net" viewBox="-23 -23 46 46"><path d={model.unit} fill="var(--cell)" stroke={is?'var(--blue)':'var(--rim)'} strokeWidth={is?2:1}/>
-                {task&&<path d={model.unit} fill="var(--gold)" opacity=".25" style={{clipPath:'inset('+(90-progress*80)+'% 0 0)'}}/>}
-                {hot&&<path className="go-spin" d={model.unit} fill="none" stroke="var(--gold)" strokeWidth="1.8" pathLength={100} strokeDasharray="24 76"/>}
-              </svg>
-              <A id={c.agent} size={r*.96} plain/>{c.waiting&&<sup>?</sup>}
-            </button>
-          })}
-          <button className="go-device" style={{left:x,top:y}} onClick={e=>{e.stopPropagation();setPick({d})}}><I k="device" size={14}/>{dev.label}{n>0&&<><strong>{n} 在忙</strong><i className="dot"/></>}</button>
-        </React.Fragment>
-      })}
-    </div>
+    <HiveCanvas {...{devices,rooms,pick,setPick,enter,head,theme,A,I}}/>
     {allEvents.length>0&&<Timeline {...{events:allEvents,now,head,setHead}}/>}
     {device&&<div className="go-float glass">
       <div className="row">{selected?<A id={target} size={36}/>:<I k="device" size={24}/>}<div className="grow"><b>{selected?name(target):device.label}</b><small className="line">{selected?device.label+' · '+(selected.waiting?'等你决定':selected.busy?'在忙':'空闲'):device.cells.filter(c=>c.agent!=='you').length+' 个 Agent'}</small></div>
@@ -115,7 +83,7 @@ function Honey({devices,rows,allEvents,rooms,enter,now,head,setHead,newGroup,pic
     </div>}
   </div>
 }
-function Overview({rooms,catalog,enter,newGroup,now,act,waiting}){
+function Overview({rooms,catalog,enter,newGroup,now,act,waiting,theme}){
   const [head,setHead]=useState(0),[pick,setPick]=useState(null)
   const at=rewind(rooms,head),rows=activity(at),devices=scene(at,catalog)
   const cells=devices.flatMap(d=>d.cells).filter(c=>c.agent!=='you')
@@ -139,7 +107,7 @@ function Overview({rooms,catalog,enter,newGroup,now,act,waiting}){
 
       </div>
     </section>
-    <Honey {...{devices,rooms:at,pick,setPick,rows,enter,now,head,setHead,newGroup,allEvents:activity(rooms)}}/>
+    <Honey {...{devices,rooms:at,pick,setPick,rows,enter,now,head,setHead,newGroup,theme,allEvents:activity(rooms)}}/>
     <section className="go-news"><div className="go-label"><b>动态</b></div><div className="scroll">
       {!head&&at.filter(pending).map(r=><section key={r.id}>
         <button className="go-ref full cut" onClick={()=>enter(r.id)}>{r.title} ›</button>
@@ -550,7 +518,7 @@ function Panel({exit,openSession}){
   },[!!init,!!room,!!data])
 
   const catalog=data?.catalog||[]
-  const props={net:data?.network,catalog,rooms,enter,act,showDialog,newGroup,now,waiting}
+  const props={net:data?.network,catalog,rooms,enter,act,showDialog,newGroup,now,waiting,theme}
   const agent=init&&(catalog.find(a=>a.id===init.agent)||catalog.find(a=>!a.remote&&aid(a.id)===aid(init.agent)))
   const title=init&&({new:init.solo?'单独对话':'拉一个群',settings:'蜂巢设置',agent:name(init.agent),search:'搜索对话',review:init.question?'汇总回复':'汇总设置',activity:'处理详情',second:'请其他成员复核',file:init.file?.name,room:init.r?.title})[init.kind]
   return <div className="gohive" data-palette={theme}>

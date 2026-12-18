@@ -1137,6 +1137,22 @@ var visibleEvents = (r) => {
 };
 var activity = (rooms) => rooms.flatMap((r) => visibleEvents(r).map((e) => ({ ...e, room: r.id, roomTitle: rooms.length > 1 ? r.title : null }))).sort((a, b2) => b2.time - a.time);
 var holding = (r, id) => r.tasks.find((t) => aid(t.who) === aid(id) && ["doing", "need"].includes(t.state));
+function headlineOf(text) {
+  if (!text) return "";
+  const lines = String(text).replace(/\r/g, "").split("\n");
+  let inCode = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.startsWith("```")) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode || !line) continue;
+    const clean = line.replace(/^#+\s*/, "").replace(/^[-*+]\s+/, "").replace(/^>\s*/, "").replace(/[`*_~]+/g, "").replace(/\s+/g, " ").trim();
+    if (clean) return clean.length > 96 ? clean.slice(0, 95) + "\u2026" : clean;
+  }
+  return "";
+}
 function rewind(rooms, head) {
   if (!head) return rooms;
   return rooms.flatMap((r) => {
@@ -1162,6 +1178,7 @@ function rewind(rooms, head) {
       each: r.each,
       tasks,
       events,
+      history,
       members,
       done: !!history.at(-1)?.finished,
       paused: log.paused,
@@ -1170,9 +1187,22 @@ function rewind(rooms, head) {
     }];
   });
 }
+function openAsks(rooms) {
+  const set = /* @__PURE__ */ new Set();
+  for (const r of rooms) {
+    const asked = /* @__PURE__ */ new Set();
+    for (const e of r.events || []) {
+      if (e.kind === "say" && e.ask && e.to?.length) for (const t of e.to) asked.add(t);
+      else if (e.kind === "say" && e.by) asked.delete(e.by);
+    }
+    for (const id of asked) set.add(r.id + "\0" + id);
+  }
+  return set;
+}
 var scene = (rooms, catalog) => {
-  const people = rooms.flatMap((r) => r.members.map((m2) => ({ ...m2, room: r.id, task: holding(r, m2.id) })));
-  const local = { label: "\u672C\u673A", cells: [{ id: "you", agent: "you" }] };
+  const asks = openAsks(rooms);
+  const people = rooms.flatMap((r) => r.members.map((m2) => ({ ...m2, room: r.id, task: holding(r, m2.id), asked: Boolean(m2.busy && !m2.waiting && asks.has(r.id + "\0" + m2.id)) })));
+  const local = { label: "\u672C\u673A", cells: [{ id: "you", agent: "you", key: "you" }] };
   const groups = /* @__PURE__ */ new Map([["local", local]]);
   for (const a of catalog.filter((x2) => x2.installed)) {
     const key = a.host || "local";
@@ -1180,10 +1210,100 @@ var scene = (rooms, catalog) => {
     const group = groups.get(key);
     const all = people.filter((m2) => (m2.host || "local") === key && aid(m2.agent) === aid(a.id));
     const active = all.filter((m2) => m2.busy || m2.waiting);
-    for (const m2 of active.length ? active : [all[0] || { id: a.id, agent: a.id }]) group.cells.push({ ...m2, catalogId: a.id });
+    const picked = active.length ? active : [all[0] || { id: a.id, agent: a.id }];
+    picked.forEach((m2, idx) => group.cells.push({ ...m2, catalogId: a.id, key: key + "/" + aid(a.id) + (idx ? "#" + m2.room : "") }));
   }
   return [...groups.values()];
 };
+function resolveCell(devices, room, seatId) {
+  if (!seatId) return null;
+  if (seatId === "you") return "you";
+  const cells = devices.flatMap((d) => d.cells);
+  const member = room?.members?.find((m2) => m2.id === seatId);
+  const host = member?.host || "local";
+  const agent = aid(member?.agent || seatId);
+  const exact = room && cells.find((c) => c.room === room.id && (c.id === seatId || aid(c.agent) === agent) && (c.host || "local") === host);
+  if (exact) return exact.key;
+  const sameHost = cells.find((c) => c.agent !== "you" && (c.host || "local") === host && aid(c.agent) === agent);
+  if (sameHost) return sameHost.key;
+  return cells.find((c) => c.agent !== "you" && aid(c.agent) === agent)?.key || null;
+}
+function matesOf(rooms, devices, cellKey) {
+  const mates = /* @__PURE__ */ new Set();
+  if (!cellKey) return mates;
+  for (const r of rooms) {
+    const keys = /* @__PURE__ */ new Set(["you"]);
+    for (const m2 of r.members || []) {
+      const k2 = resolveCell(devices, r, m2.id);
+      if (k2) keys.add(k2);
+    }
+    if (keys.has(cellKey)) {
+      for (const k2 of keys) if (k2 !== cellKey) mates.add(k2);
+    }
+  }
+  return mates;
+}
+function mapEvents(rooms, devices) {
+  const out = [];
+  for (const r of rooms) {
+    const cellOf = (id) => resolveCell(devices, r, id);
+    const roomKeys = /* @__PURE__ */ new Set(["you"]);
+    for (const m2 of r.members || []) {
+      const k2 = cellOf(m2.id);
+      if (k2) roomKeys.add(k2);
+    }
+    for (const e of r.events || []) {
+      if (e.added || e.hidden) continue;
+      const id = r.id + ":" + (e.id ?? e.time);
+      if (e.kind === "say") {
+        const from = cellOf(e.by);
+        if (!from) continue;
+        const rawTo = e.to?.length ? e.to.map(cellOf) : [...roomKeys];
+        const to = [...new Set(rawTo.filter((k2) => k2 && k2 !== from))];
+        out.push({ id, time: e.time || 0, kind: "say", from, to, headline: headlineOf(e.message), ask: !!e.ask, room: r.id });
+      } else if (e.kind === "note" && e.to?.length && e.by === e.to[0] && String(e.message || "").startsWith("\u6536\u5230\u8FFD\u52A0\u6C47\u603B\u8BF7\u6C42")) {
+        const to = [cellOf(e.to[0])].filter((k2) => k2 && k2 !== "you");
+        if (to.length) out.push({ id, time: e.time || 0, kind: "say", from: "you", to, headline: headlineOf(e.message), ask: true, room: r.id });
+      } else if (e.kind === "note" && e.state === "done") {
+        const from = cellOf(e.by);
+        if (!from) continue;
+        if (r.each) out.push({ id, time: e.time || 0, kind: "say", from, to: from === "you" ? [] : ["you"], headline: headlineOf(e.submission || e.message), ask: false, room: r.id });
+        else out.push({ id, time: e.time || 0, kind: "done", from, to: [], headline: headlineOf(e.message), ask: false, room: r.id });
+      } else if (e.kind === "note" && e.message === "\u5B8C\u6210\u6C47\u603B") {
+        const from = cellOf(e.by);
+        if (from) out.push({ id, time: e.time || 0, kind: "done", from, to: [], headline: headlineOf(e.message), ask: false, room: r.id });
+      } else if (e.kind === "note" && e.state === "doing") {
+        const from = cellOf(e.by);
+        if (from && !r.each) out.push({ id, time: e.time || 0, kind: "claim", from, to: [], headline: headlineOf(e.message), ask: false, room: r.id });
+      } else if (e.kind === "note" && e.state === "need") {
+        const from = cellOf(e.by);
+        if (from) out.push({ id, time: e.time || 0, kind: "need", from, to: [], headline: headlineOf(e.message), ask: false, room: r.id });
+      } else if (e.kind === "note" && e.state === "open") {
+        const from = cellOf(e.by);
+        if (from) out.push({ id, time: e.time || 0, kind: "back", from, to: [], headline: headlineOf(e.message), ask: false, room: r.id });
+      } else if (e.kind === "error" || e.state === "failed") {
+        const from = cellOf(e.by);
+        if (from) out.push({ id, time: e.time || 0, kind: "trouble", from, to: [], headline: headlineOf(e.message), ask: false, room: r.id });
+      }
+    }
+    const meta = /* @__PURE__ */ new Map();
+    for (const h of r.history || []) {
+      if (h.add) meta.set(h.add.id, { title: h.add.title, who: h.add.for, steps: h.add.steps || [] });
+      if (h.change && h.task) {
+        const t = meta.get(h.task) || { title: "", steps: [] };
+        if (h.change.who) t.who = h.change.who;
+        if (h.change.steps) t.steps = h.change.steps;
+        meta.set(h.task, t);
+        if (typeof h.change.step === "number" && !h.change.state) {
+          const from = cellOf(h.by || t.who);
+          const label = t.steps?.[h.change.step] || t.title;
+          if (from && label) out.push({ id: r.id + ":step:" + h.id, time: h.time || 0, kind: "step", from, to: [], headline: headlineOf(label), ask: false, room: r.id });
+        }
+      }
+    }
+  }
+  return out.sort((a, b2) => a.time - b2.time);
+}
 
 // board.js
 var phase = (x2) => ({ done: "\u5DF2\u5B8C\u6210", doing: "\u6C47\u603B\u4E2D", paused: "\u5DF2\u6682\u505C", failed: "\u672A\u6210\u529F", missing: "\u7F3A\u5C11\u6B63\u6587", interrupted: "\u5DF2\u4E2D\u65AD" })[x2.state];
@@ -2956,57 +3076,115 @@ function SecondLook({ r, nav, close }) {
 }
 
 // panel.jsx
-var React5 = __toESM(require("react"), 1);
+var React6 = __toESM(require("react"), 1);
 
 // panel.css
-var panel_default = '.gohive {\n --ink:#1d222e;--sub:#51596a;--muted:#626977;--blue:#4968bb;--gold:#de941b;--track:#ccd5ea;--soft:#1735720c;--active:#4c6bba19;--glass:#ffffffa6;--paper:#f9faff;--cell:#fff;--net:#839ada35;--rim:#a5b3d250;--line:#2e3c5814;--shade:#1b29471a;--good:#347557;--shadow:0 8px 0 var(--shade),0 1px 2px #0001;--sheet:#e8edf7;\n --sky:radial-gradient(ellipse 84% 103% at 93% 0%,#cfdcfdd9,transparent 77%),radial-gradient(ellipse 95% 85% at 7% 100%,#e7e4f5,transparent 68%),linear-gradient(#ebf1fd,#f7f8fc);\n position:fixed;inset:0;z-index:140;isolation:isolate;display:flex;flex-direction:column;background:var(--sky);color:var(--ink);font:450 14px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;text-align:left;overflow:hidden;letter-spacing:.01em;user-select:none;color-scheme:light;\n}\n.gohive[data-palette=dark]{--ink:#e7eaf2;--sub:#c2c7d3;--muted:#a4acba;--blue:#9eb8ff;--gold:#e7ac44;--track:#454c5e;--soft:#dde6ff10;--active:#8faffc2a;--glass:#ffffff12;--paper:#2e3340;--cell:#3b4459;--net:#849bd32e;--rim:#ffffff19;--line:#d3ddfd17;--shade:#11182733;--good:#86ccad;--sheet:#252b37;--sky:radial-gradient(ellipse 84% 103% at 93% 0%,#2d384fcc,transparent 77%),radial-gradient(ellipse 90% 75% at 4% 100%,#262738,transparent 68%),linear-gradient(#1d222b,#1e1e25);color-scheme:dark;}\n@media(prefers-color-scheme:dark){.gohive[data-palette=auto]{--ink:#e7eaf2;--sub:#c2c7d3;--muted:#a4acba;--blue:#9eb8ff;--gold:#e7ac44;--track:#454c5e;--soft:#dde6ff10;--active:#8faffc2a;--glass:#ffffff12;--paper:#2e3340;--cell:#3b4459;--net:#849bd32e;--rim:#ffffff19;--line:#d3ddfd17;--shade:#11182733;--good:#86ccad;--sheet:#252b37;--sky:radial-gradient(ellipse 84% 103% at 93% 0%,#2d384fcc,transparent 77%),radial-gradient(ellipse 90% 75% at 4% 100%,#262738,transparent 68%),linear-gradient(#1d222b,#1e1e25);color-scheme:dark;}}\n.gohive {\n & *,& *:before,& *:after{box-sizing:border-box;min-width:0;scrollbar-width:thin;scrollbar-color:transparent transparent}\n & *.scroll:hover,& dialog:hover{scrollbar-color:var(--rim) transparent}\n & button,& input,& textarea{font:inherit;color:inherit;letter-spacing:inherit;background:none;outline:0;border:none;margin:0;text-align:inherit;box-shadow:none;padding:0;cursor:pointer;border-radius:9px;white-space:normal;transition:background-color .13s,transform .13s}\n & input,& textarea{cursor:text;user-select:text}\n & button:hover:not(:disabled){background-color:var(--soft)}\n & button:active:not(:disabled){scale:.985}\n & button:disabled{cursor:default}\n & button[aria-label]{display:inline-flex;justify-content:center;align-items:center;min-width:26px;min-height:26px}\n & :is(button,input,textarea,[tabindex]):focus-visible{outline:2px solid var(--blue);outline-offset:-2px}\n & small,.small{font-size:12px;color:var(--muted);font-weight:500;line-height:1.5}\n & h1,& h2,& h3,& b,& strong{margin:0;font-weight:650}\n & h1{font-size:26px}\n & h2{font-size:18px;line-height:25px}\n & h3{font-size:15px;color:var(--sub)}\n & p{line-height:1.65;color:var(--sub);margin:10px 0}\n & svg{flex:none}\n & img{pointer-events:none}\n & .row{display:flex;align-items:center;gap:8px}\n & .wrap{flex-wrap:wrap}\n & .full{width:100%}\n & .cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n & .grow{flex:1;min-height:0}\n & .line{display:block}\n & .blue{color:var(--blue)}\n & .pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;word-break:break-word}\n & .scroll{overflow:auto;min-height:0;overscroll-behavior:contain}\n & .glass,& .lift{background:var(--glass);border:1px solid #ffffff14;border-radius:20px}\n & .lift{border-radius:30px;box-shadow:var(--shadow);backdrop-filter:blur(20px)}\n & .round{height:44px;width:44px;border-radius:50%;flex-shrink:0}\n & .dot{background:var(--blue);opacity:.66;width:7px;height:7px;border-radius:50%;display:inline-block;flex-shrink:0}\n & .dot.good{background:var(--good);opacity:1}\n & .chip{display:inline-flex;align-items:center;justify-content:center;gap:5px;border-radius:30px;padding:6px 11px;font-size:13px;background:var(--glass);white-space:nowrap;line-height:1.45;min-height:28px}\n & .chip.ink,& .chip.ink:hover:not(:disabled){background:var(--ink);color:var(--paper);font-weight:620}\n & .chip.on,& .chip[aria-pressed=true]{background:var(--active);color:var(--blue);font-weight:640}\n & .chip[disabled]{opacity:.52}\n & .go-av{display:inline-flex;vertical-align:middle;align-items:center;justify-content:center;flex:none;border-radius:30%;background:var(--soft);box-shadow:inset 0 0 0 .5px var(--line);color:var(--sub)}\n & .go-av img{width:78%;height:78%;object-fit:contain}\n & .go-av.bare{background:none;box-shadow:none}\n & .go-av.bare img{width:100%;height:100%}\n & .go-titlebar{height:40px;padding:0 16px 0 96px;flex:none;position:relative;-webkit-app-region:drag;gap:11px;color:var(--sub)}\n & .go-titlebar button{ -webkit-app-region:no-drag}\n & .go-find{position:absolute;left:50%;transform:translateX(-50%);background:var(--glass);height:28px;border-radius:10px;width:min(380px,36vw);padding:0 10px;font-size:13px}\n & .go-find small{font-size:11px;background:var(--paper);padding:0 6px;border-radius:5px}\n & .go-exit{font-size:12px;line-height:22px;gap:4px;padding:0 10px;border-radius:8px}\n & .go-exit{display:flex!important;padding:0 6px}\n & .go-surface{display:flex;flex:1;min-height:0}\n & main{display:flex;flex-direction:column;position:relative;flex:1;min-height:0;container-type:inline-size}\n & .go-side{width:285px;border-right:1px solid var(--line);padding:4px 10px 0;display:flex;flex-direction:column}\n & .go-side nav{padding-bottom:9px}\n & .go-side nav button{height:36px;gap:12px;padding:0 10px 0 14px;margin-bottom:2px;font-size:14px;color:var(--sub);border-radius:10px}\n & .go-side .selected{color:var(--ink);background:var(--active);font-weight:650;box-shadow:inset 0 0 0 .6px #647ed427}\n & .go-tools{padding:10px 0;border-block:1px solid var(--line);gap:5px}\n & .go-tools .chip{font-size:12px;min-height:27px;padding:3px 7px;gap:3px;background-color:transparent;border:1px solid var(--line)}\n & .go-tools .chip.ink{background:var(--ink)}\n & .go-recent{height:44px;color:var(--sub);font-size:12px;padding:0 0 0 10px;gap:5px}\n & .go-filters{gap:4px;margin-bottom:8px}\n & .go-filters .chip{padding:4px 8px;font-size:12px;min-height:27px}\n & .go-side .scroll small.line{margin:19px 10px 4px;font-weight:630}\n & .go-recentrow{height:44px;font-size:15px;padding:0 10px;border-radius:13px}\n & .go-foot{border-top:1px solid var(--line);gap:15px;padding:12px 1px 14px 19px;font-size:12px}\n & .go-foot small{font-size:11px}\n & .go-overview{flex:1;width:100%;max-width:1760px;margin:auto;display:grid;grid-template-columns:clamp(256px,22cqw,340px) minmax(0,1fr) clamp(280px,24cqw,400px);gap:28px;padding:18px 28px 0;min-height:0}\n & .go-groups,& .go-news,& .go-center{display:flex;flex-direction:column;min-height:0;position:relative}\n & .go-heading{height:65px;flex:none}\n & .go-heading small{display:block;color:var(--sub);font-size:12.5px}\n & .go-label{height:28px;line-height:28px;margin-bottom:8px;flex:none}\n & .go-label small{font-weight:650}\n & .go-news{padding-top:65px}\n & .go-group{display:block;padding:12px 13px;margin-bottom:10px;width:100%;border-radius:20px}\n & button.glass:hover:not(:disabled),& button.lift:hover:not(:disabled){background:var(--paper)}\n & .go-meter{display:flex;height:4px;margin:9px 0 10px;gap:3px}\n & .go-meter span{border-radius:4px;flex:1;overflow:hidden;background:var(--track)}\n & .go-meter i{display:block;height:100%;background:var(--gold)}\n & .go-meter [data-kind=doing] i{background:linear-gradient(90deg,#eec477,var(--gold))}\n & .go-meter [data-kind=need] i{background:var(--blue)}\n & .go-seat{height:23px;font-size:13px;gap:8px}\n & .go-seat span.cut{color:var(--sub);font-size:12px}\n & .go-last{font-size:12px;color:var(--sub);margin-top:9px;line-height:17px}\n & .go-add{display:flex;width:100%;justify-content:center;align-items:center;border:1px solid var(--line);color:var(--blue);font-weight:650;height:44px;gap:6px;border-radius:30px;margin:10px 0}\n & .go-empty{padding:12px;font-size:13px;display:block;text-align:center;width:100%;color:var(--sub)}\n & .go-event{display:flex;align-items:center;gap:2px;width:100%;height:36px}\n & .go-event>.cut{margin:0 10px;line-height:22px}\n & .go-event small{font-size:11px;white-space:nowrap}\n & .go-event svg{color:var(--sub)}\n & .go-map{position:relative;flex:1;isolation:isolate;overflow:hidden}\n & .go-net{position:absolute;inset:0;pointer-events:none}\n & .go-cell,& .go-device{position:absolute;transform:translate(-50%,-50%);display:flex;justify-content:center;align-items:center;border-radius:50%}\n & .go-cell{filter:drop-shadow(0 4px 12px #d9972a24)}\n & .go-cell .go-av{position:relative}\n & .go-cell.hot{filter:drop-shadow(0 0 18px #e4972e66)}\n & .go-cell:hover:not(:disabled){scale:1.065;z-index:2;background:none}\n & .go-cell sup{position:absolute;background:var(--blue);color:var(--paper);width:15px;height:15px;font-weight:700;border-radius:50%;right:0;top:2px;font-size:10px;border:1px solid var(--glass)}\n & .go-device{color:var(--sub);background:var(--glass);border-radius:20px;border:1px solid var(--line);font-size:12px;padding:3px 8px;gap:4px;white-space:nowrap;font-weight:650;line-height:17px}\n & .go-device:hover:not(:disabled){background:var(--paper)}\n & .go-device strong,& .go-note strong{color:var(--gold)}\n & .go-device .dot{height:6px;width:6px}\n & .go-timeline{padding:8px 13px 10px;margin:8px 0 22px;flex:none}\n & .go-timeline .row{height:28px}\n & .go-timeline small{font-weight:600}\n & .go-bars{display:flex;align-items:flex-end;gap:2px;height:30px;cursor:ew-resize;touch-action:none;position:relative}\n & .go-bars i{flex:1;border-radius:2px;pointer-events:none}\n & .go-bars em{position:absolute;bottom:0;width:2px;height:25px;border-radius:2px;background:var(--blue)}\n & .go-float{position:absolute;bottom:22px;left:0;right:0;padding:16px;background:var(--paper);box-shadow:var(--shadow);z-index:4;max-height:82%;overflow:auto}\n & .go-float .row+.row{margin-top:12px}\n & .go-inset{background:var(--soft);padding:10px;border-radius:14px;margin:9px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}\n & .go-inset .row{margin-top:7px}\n & .pulse{animation:go-link 1.6s infinite linear}\n\n & .go-room{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:32px;padding:6px 16px 10px 28px;min-height:0;flex:1}\n & .go-chat{display:flex;flex-direction:column;min-height:0;width:100%;max-width:870px;margin:0 auto;position:relative}\n & .go-chat header{height:52px;gap:9px;flex:none;padding-right:12px}\n & .go-name{padding:5px 15px;text-align:left;max-width:calc(100% - 57px)}\n & .go-name b{display:block;font-size:16px}\n & .go-name small{display:block;font-size:12px;color:var(--sub)}\n & .go-log{margin:6px -3px 0;padding:0 8px 12px}\n & .go-note{text-align:center;font-size:12px;color:var(--sub);margin:11px 0 5px}\n & .go-note button{display:inline-flex;align-items:center;gap:5px;max-width:100%;overflow-wrap:anywhere}\n & .go-note .row{justify-content:center;gap:6px;margin:5px 0 12px}\n & .go-note .chip{font-size:12px;background:var(--soft);font-weight:580;padding:3px 7px;min-height:26px}\n & .go-speech{display:flex;flex-direction:column;align-items:flex-start;gap:7px;margin-top:14px}\n & .go-speech .row{gap:8px}\n & .go-speech small{font-size:11px}\n & .go-bubble{max-width:95%;background:var(--glass);padding:10px 13px;border-radius:4px 20px 20px 20px;font-size:14px;line-height:1.55}\n & .go-speech.mine{align-items:flex-end;margin-bottom:15px}\n & .mine .go-bubble{background:var(--active);border-radius:20px 5px 20px 20px}\n & .go-quote{border-left:2px solid var(--track);padding-left:7px;color:var(--sub);font-size:12px;margin-bottom:6px}\n & .mention{display:inline-flex;align-items:center;gap:4px;color:var(--blue);background:var(--active);border-radius:7px;padding:0 6px;margin-right:6px;font-weight:650}\n & .go-original{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--sub);margin-top:4px}\n & .go-dock{position:relative;display:grid;gap:11px;padding-top:6px}\n & .go-doing{font-size:12px}\n & .go-doing button{padding:6px 10px;gap:10px}\n & .go-doing .go-av{border-radius:50%;box-shadow:0 0 0 1px var(--gold)}\n & .go-doing+button.round{height:36px;width:36px}\n & .go-compose{min-height:54px;padding:6px 6px 6px 17px}\n & .go-compose textarea{flex:1;resize:vertical;padding:6px 0;max-height:25vh}\n & .go-compose .round{height:40px;width:40px;border:1px solid var(--line);color:var(--sub)}\n & .go-compose .round:disabled{opacity:.5}\n & .go-placeholder{color:var(--muted);height:36px}\n & .go-to{font-weight:600;color:var(--blue)}\n & .go-menu{position:absolute;bottom:64px;z-index:4;background:var(--paper);border-radius:16px;padding:7px}\n & .go-menu button{padding:8px 15px;width:100%}\n & .go-boardcol{display:flex;flex-direction:column;align-items:flex-end;gap:14px;padding:4px 16px 0;min-height:0}\n & .go-members{display:flex;align-items:center;min-height:44px;padding:5px 8px 5px 15px}\n & .go-members .go-av{margin-left:-8px;border:1px solid var(--glass)}\n & .go-board{width:100%;padding:9px 14px 5px;border-radius:20px}\n & .go-board>.row{height:24px;gap:6px}\n & .go-board>.go-meter{margin:5px 0 16px}\n & .go-task>button{height:34px;gap:9px}\n & .go-task>button small{max-width:38%}\n & .go-taskbody{padding:2px 0 7px 23px;overflow-wrap:anywhere;font-size:13px}\n & .go-taskbody .pre{margin:6px 0}\n & .go-status{height:16px;width:16px;flex:none;display:inline-grid;place-items:center;border-radius:50%;border:1.6px dashed var(--muted);color:var(--gold);font-weight:650;font-size:12px}\n & .go-status.done{border:1.7px solid var(--gold)}\n & .go-status.doing{border:1.6px solid var(--rim);border-top-color:var(--gold);border-right-color:var(--gold)}\n & .go-status.need{color:var(--blue);border:1.6px solid currentColor}\n & .strike{text-decoration:line-through;color:var(--muted)}\n & .go-steps{display:flex;gap:5px;flex-wrap:wrap;margin:5px 0}\n & .go-steps span{background:var(--active);border-radius:14px;padding:2px 8px;font-size:12px;font-weight:650;color:var(--sub)}\n & .go-steps .past{background:none;box-shadow:inset 0 0 0 1px var(--rim);text-decoration:line-through}\n & .go-steps .active{background:var(--gold);color:#fff}\n & .go-addtask{height:34px;gap:9px;width:100%;color:var(--sub);font-size:13px}\n & .go-extra{margin:60px auto 0;padding:0 16px 36px;max-width:720px;width:100%}\n & .go-extra>.glass{padding:12px 16px;margin:20px -6px}\n & .go-info{padding:13px 6px;gap:13px;font-size:15px}\n & .go-extra .go-info small{margin-top:3px}\n & .go-dialog{position:fixed;inset:0;margin:auto;padding:0 22px 21px;width:min(452px,calc(100vw - 28px));max-width:98%;max-height:calc(100dvh - 56px);overflow:auto;background:var(--sheet);border:none;border-radius:27px;color:var(--ink);box-shadow:0 20px 90px #14245133;overscroll-behavior:contain}\n & .go-dialog::backdrop{background:#16234558;backdrop-filter:blur(4px)}\n & .go-dialogtop{min-height:61px;background:var(--sheet);position:sticky;top:0;z-index:2}\n & .go-dialogtop button{background:var(--soft);border-radius:50%}\n & .go-form{display:flex;flex-direction:column;gap:10px}\n & .go-form>textarea,& input{background:var(--glass);border-radius:17px;padding:14px 15px;width:100%;font-size:15px;resize:vertical;min-height:50px}\n & .go-form>textarea{min-height:94px;max-height:175px}\n & .go-form h3{margin:4px 3px 0;font-size:14px}\n & .go-form h3 small{margin-left:4px}\n & .go-form .chip{font-weight:600;padding:6px 10px;gap:7px}\n & .go-modes{display:grid;grid-template-columns:1fr 1fr;gap:10px}\n & .go-modes button{display:flex;flex-direction:column;align-items:flex-start;background:var(--glass);border-radius:14px;padding:9px 11px;border:1px solid transparent}\n & .go-modes button[aria-pressed=true]{border-color:var(--blue);background:var(--active);color:var(--blue)}\n & .go-modes button span{font-size:12px;color:var(--sub);margin-top:2px}\n & .go-modes button b{margin-top:5px}\n & .go-modes button svg{opacity:.58}\n & .go-modes button[aria-pressed=true] svg{opacity:1}\n & .go-modeslist{padding:3px 12px;border-radius:16px}\n & .go-modeslist .row{height:40px}\n & .go-modeslist .row+.row{border-top:1px solid var(--line)}\n & .go-modeslist .chip{font-size:12px;color:var(--sub);background:var(--soft);padding:4px 10px}\n & .go-form .go-bottom{margin:0 -4px -12px;padding:10px 4px 7px;position:sticky;bottom:-13px;z-index:1;background:var(--sheet);border-top:1px solid var(--line)}\n & .go-form .go-bottom .chip{white-space:normal}\n & .go-news .scroll{padding-bottom:115px}\n & .go-chat .round,& .go-task .go-status,& .go-name,& .go-chip,& .chip,& .go-add,& .go-members,& .go-device,& .go-compose{corner-shape:round}\n & .go-dialog{scroll-padding:66px 0 78px}\n & .go-action{background:var(--ink);color:var(--paper);padding:10px 20px;border-radius:30px;font-weight:620}\n & .go-action:hover:not(:disabled){background:var(--blue);color:var(--paper)}\n & .go-action:disabled{opacity:.33}\n & .go-confirm{max-height:28vh;overflow:auto;padding:16px}\n & .go-results{margin-top:12px}\n & .go-results button{padding:12px 9px}\n & .go-results:not(:empty)+.go-none{display:none}\n & .go-loader{display:grid;justify-items:center;gap:15px;margin:auto}\n & .go-error{position:absolute;left:50%;top:50px;transform:translateX(-50%);padding:12px 18px;background:var(--paper);border-radius:16px;box-shadow:var(--shadow);width:max-content;max-width:88%;z-index:5;overflow-wrap:anywhere}\n & .error,& .go-error{color:#c45240}\n}\n@keyframes go-link{to{stroke-dashoffset:-52}}\n@media(prefers-reduced-motion:reduce){.gohive .pulse{animation:none}}\n@media(max-height:875px){\n .gohive .go-dialog .go-form{gap:8px}\n .gohive .go-dialog .go-dialogtop{min-height:52px}\n .gohive .go-dialog .go-modes button{padding:7px 10px}\n .gohive .go-dialog .go-modeslist .row{height:36px}\n .gohive .go-dialog .go-form>textarea{min-height:80px;line-height:1.35;padding:11px 13px}\n .gohive .go-dialog .go-form .go-modes button svg{height:47px}\n}\n@media(max-width:1190px){.gohive .go-side{width:234px}}\n@media(max-width:980px){.gohive .go-side{width:217px}.gohive .go-titlebar{padding-left:86px}.gohive .go-filters{gap:2px}.gohive .go-filters .chip{font-size:11px;padding-inline:6px}}\n@media(max-width:810px){.gohive .go-side{position:absolute;z-index:10;left:0;top:40px;bottom:0;width:265px;background:var(--sheet);box-shadow:0 14px 40px var(--shade)}}\n@media(max-width:695px){.gohive .go-find{position:static;transform:none;width:auto}.gohive .go-find small,.gohive .go-find span{display:none}.gohive .go-titlebar{gap:3px;padding-right:5px}}\n@container(max-width:885px){\n .gohive .go-overview{grid-template-columns:clamp(198px,26cqw,245px) 1fr clamp(185px,26cqw,255px);padding:14px 16px 0;gap:16px}\n .gohive .go-room{grid-template-columns:minmax(0,1fr) 280px;gap:15px;padding-inline:14px}\n .gohive .go-boardcol{padding-inline:0}\n}\n@container(max-width:683px){\n .gohive .go-overview{display:flex;flex-direction:column;overflow:auto;padding-top:12px}\n .gohive .go-heading{position:absolute;top:12px;left:15px}\n .gohive .go-center{order:-1;height:410px;flex:none;margin-top:38px}\n .gohive .go-map{min-height:270px}\n .gohive .go-groups,.gohive .go-news{position:static;padding:0;flex:none}\n .gohive .go-timeline{margin-bottom:0}\n .gohive .go-room{display:flex;flex-direction:column;gap:10px}\n .gohive .go-chat{flex:1}\n .gohive .go-boardcol{max-height:31%;flex:none}\n .gohive .go-members{position:absolute;top:8px;right:15px}\n .gohive .go-chat header{margin-right:95px}\n .gohive .go-board{border-radius:16px}\n}\n.gohive {\n & select{color:var(--ink);font:inherit;font-size:13px;border-radius:9px;padding:5px 7px;border:1px solid var(--rim);background:var(--paper);max-width:100%}\n & .go-trust{margin:18px 0;cursor:pointer}\n & .go-trust input[type=checkbox]{width:17px;height:17px;min-height:0;accent-color:var(--blue);cursor:pointer;padding:0;appearance:auto}\n & .go-path{font-size:13px;border-radius:12px;padding:10px 12px;min-height:40px}\n & .go-pair textarea{width:100%;padding:10px;resize:none;word-break:break-all;background:var(--soft);border-radius:10px;margin:10px 0}\n & .go-pair svg{display:block;max-width:100%;margin:16px auto}\n & .go-files .chip{max-width:100%;display:block}\n & .go-files input[hidden]{display:none}\n & .go-dock .go-files{max-height:90px;overflow:auto}\n & .go-extra .chip:disabled{opacity:.55}\n & .go-device{max-width:175px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}\n}\n.gohive .go-summary{margin:15px 0;padding:12px 15px;overflow:auto;max-height:32vh;overflow-wrap:anywhere;user-select:text}\n.gohive .go-defaults{margin:14px 0}\n.gohive .go-defaults summary{cursor:pointer;color:var(--blue)}\n.gohive .go-defaults>*{display:block;margin-top:8px}\n.gohive .go-defaults .row{display:flex}\n.gohive .go-status.failed{color:#cf4942;border:1px solid currentColor}\n.gohive {\n & .go-dialog:has(.go-choice){width:min(534px,calc(100vw - 28px))}\n & .go-choicebox{flex:1 0 100%}\n & .go-choicecard{padding:13px 14px;border-radius:15px;margin:10px 0}\n & .go-choices .go-choicecard{margin:0 0 8px}\n & .go-choice{display:grid;grid-template-columns:minmax(0,1fr) minmax(114px,30%);gap:10px;margin:9px 0}\n & .go-choice label{color:var(--sub);font-size:12px;display:flex;gap:4px;flex-direction:column}\n & .go-choice select{width:100%;min-height:35px;cursor:pointer;padding-inline:9px;text-overflow:ellipsis}\n & .go-choice select:disabled{cursor:default;opacity:.68}\n & .go-choice select:focus-visible,& .go-choicecard select:focus-visible{outline:2px solid var(--blue);outline-offset:1px}\n & .go-modelstamp{color:var(--blue);font-size:13px;max-width:57%;border-radius:8px;background:var(--active);padding:4px 9px}\n & .go-speech .go-modelstamp{font-size:11px;padding:2px 5px;max-width:49%}\n & .go-blank{display:grid;justify-items:center;align-content:center;gap:9px;min-height:190px;color:var(--sub);text-align:center}\n & .go-members.go-roster{width:100%;padding:8px 13px;display:block;border-radius:17px;max-height:27%;flex-shrink:0;overflow:auto;text-align:left}\n & .go-roster>.row{font-size:12px;gap:6px;min-height:28px}\n & .go-roster>.row>span.cut{flex:none}\n & .go-roster .go-av{margin:0}\n & .go-roster small{font-size:11px;text-align:right;color:var(--blue)}\n & .go-info:has(.go-choicebox){border-top:1px solid var(--line);gap:7px}\n & .go-form .go-path{font-size:14px}\n & .go-choicecard .chip{font-size:12px}\n}\n@container(max-width:683px){\n .gohive .go-members.go-roster{display:flex;position:static;max-height:46px;gap:16px;overflow-x:auto;justify-content:flex-start}\n .gohive .go-members.go-roster>.row{flex:none;max-width:235px}\n .gohive .go-room:has(.go-roster) header{margin-right:0}\n .gohive .go-boardcol:has(.go-roster){gap:8px;max-height:36%}\n .gohive .go-extra .go-info{flex-wrap:wrap;gap:6px}\n .gohive .go-extra .go-modelstamp{order:5;max-width:100%;flex:1 0 90%}\n}\n@media(max-width:435px){\n .gohive .go-choice{grid-template-columns:1fr}\n .gohive .go-dialog{padding-inline:14px}\n}\n\n.gohive {\n & .go-titlebar .go-fold{width:32px;height:30px;border-radius:8px;color:var(--ink)}\n & .go-fold[aria-expanded=true]{background:var(--soft)}\n & .go-chat header .go-name{max-width:calc(100% - 160px)}\n & .go-process,& .go-review{flex:none}\n & .go-review{padding:10px 14px;font-size:13px}\n & .go-switch{border-radius:18px;background:var(--soft);padding:3px;gap:2px}\n & .go-switch button{border-radius:16px;padding:4px 12px;font-size:13px;color:var(--sub)}\n & .go-switch button[aria-pressed=true]{color:var(--blue);background:var(--glass);font-weight:650}\n & .go-switch button:disabled{opacity:.55}\n & .go-tools .go-files{flex:1}\n & .go-log{padding:0 4px 14px;margin-inline:0;scrollbar-gutter:stable}\n & .go-speech>.row{flex-wrap:wrap;max-width:100%}\n & .go-bubble{padding:13px 16px;user-select:text;overflow-wrap:anywhere}\n & .go-speech:not(.mine) .go-bubble{max-width:100%}\n & .synthesis .go-bubble{box-shadow:inset 3px 0 var(--blue);border-radius:4px 16px 16px 4px}\n & .go-original{font-size:13px;color:var(--blue);margin-top:9px;padding:3px 0}\n & .go-md{display:flow-root;user-select:text;line-height:1.72;overflow-wrap:anywhere;white-space:normal;color:var(--ink)}\n & .go-md p{color:inherit;line-height:inherit;margin:.68em 0}\n & .go-md :is(h2,h3,h4,h5,h6){margin:1em 0 .35em;line-height:1.45;font-size:1.05em;color:inherit;font-weight:650}\n & .go-md h2{font-size:1.24em}\n & .go-md h3{font-size:1.13em}\n & .go-md :is(ul,ol){margin:.5em 0;padding-left:1.5em}\n & .go-md ul{list-style:disc}\n & .go-md ol{list-style:decimal}\n & .go-md li{margin:.2em 0}\n & .go-md blockquote{margin:.7em 0;padding:.15em 1em;border-left:3px solid var(--blue);color:var(--sub)}\n & .go-md code{background:var(--soft);padding:.15em .36em;border-radius:4px;font: .91em/1.55 ui-monospace,monospace}\n & .go-md pre,& .go-table{max-width:100%;overflow:auto;scrollbar-color:var(--rim) transparent;border-radius:10px;margin:.85em 0}\n & .go-md pre{background:var(--soft);padding:12px;white-space:pre;overflow-wrap:normal}\n & .go-md pre code{background:none;padding:0}\n & .go-md a{text-decoration:underline;text-underline-offset:3px;color:var(--blue)}\n & .go-md hr{margin:1em auto;border:0;border-top:1px solid var(--rim)}\n & .go-table{border:1px solid var(--rim)}\n & .go-table table{width:100%;border-collapse:collapse;font:inherit;font-size:.95em;line-height:1.62;color:inherit}\n & .go-table :is(th,td){padding:8px 10px;min-width:8em;vertical-align:top;border:1px solid var(--line)}\n & .go-table th{background:var(--active);font-weight:650}\n & .go-table tr:nth-child(even){background:var(--soft)}\n & .go-md>:first-child{margin-top:0}\n & .go-md>:last-child{margin-bottom:0}\n & .go-trace{max-height:180px;margin:0;padding-left:26px;color:var(--sub);overflow-wrap:anywhere;user-select:text}\n & .go-receipt{border-radius:12px;background:var(--glass);padding:9px 12px;overflow-wrap:anywhere;text-align:left;font-size:13px}\n & .go-receipt summary{cursor:pointer;color:var(--blue)}\n & .go-receipt[open] summary{margin-bottom:.6em}\n & .go-note .go-receipt{margin:6px auto;max-width:94%;width:fit-content}\n & .go-note .go-receipt[open]{width:100%}\n & .go-dialog:has(.go-receipt){width:min(620px,calc(100vw - 28px))}\n & .go-question{max-height:115px;overflow:auto;overflow-wrap:anywhere;color:var(--sub)}\n & .go-source{padding:10px 12px;background:var(--glass);border-radius:12px}\n & .go-source[aria-pressed=true]{background:var(--active);color:var(--blue)}\n & .go-source span{margin-top:4px;color:var(--sub);font-size:12px}\n}\n\n.gohive .go-boardcol .go-board{min-height:76px}\n.gohive .go-boardcol .go-recent-recap{align-self:stretch}\n.gohive .go-question{max-height:145px}\n@container(max-width:683px){\n .gohive .go-boardcol .go-recent-recap{display:none}\n}\n\n.gohive .go-session-id{user-select:text;overflow-wrap:anywhere}\n.gohive .go-speaker{padding:3px 4px;margin-left:-4px}\n\n.gohive {\n & .go-board>.go-meter{margin-bottom:8px}\n & .go-boardcol .go-board{min-height:98px;scroll-padding:10px}\n & .go-board .go-job{height:33px;padding:0 6px;border-radius:9px;font-size:13px}\n & .go-job:is(:hover,:focus),& .go-live:hover,& .go-ref:hover,& .go-task:has(.go-taskbody){background:var(--active)}\n & .go-job.doing,& .go-job.doing small{color:var(--blue);font-weight:600}\n & .go-jobmark{display:inline-block;flex:none;width:8px;height:8px;border-radius:50%;background:var(--gold)}\n & .go-job.done .go-jobmark{background:#309673}\n & .go-job.doing .go-jobmark,& .go-process .go-jobmark{background:var(--blue);box-shadow:0 0 0 4px var(--active)}\n & .go-job.failed .go-jobmark,& .go-job.missing .go-jobmark{background:#d65d52}\n & .go-task{padding:0 5px;border-radius:10px}\n & .go-pending{padding:10px 14px;border-radius:18px;max-height:24dvh;overflow-wrap:anywhere;font-size:13px}\n & .go-news .go-pending{max-height:none;padding:9px}\n & .go-dock{grid-template-columns:minmax(0,1fr);gap:8px}\n & .go-doing{max-height:17dvh;border-radius:17px}\n & .go-live{padding:8px;text-align:left;border-radius:12px;font-size:13px}\n & .go-live small.line{margin:4px 0 0}\n & .go-dialog:has(.go-tabs,.go-file-image){width:min(640px,calc(100vw - 28px))}\n & .go-figures{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}\n & .go-figures div{display:grid;gap:3px;padding:12px;border-radius:16px;background:var(--active)}\n & .go-figures b{font-size:16px}\n & .go-record{border-radius:17px;padding:14px;display:grid;grid-template-columns:minmax(0,1fr);gap:10px;font-size:14px;overflow-wrap:anywhere}\n & .go-record p{margin:0}\n & .go-ref{max-width:100%;padding:7px;border-radius:8px;color:var(--blue);font-size:13px;text-align:left}\n & .go-form summary{cursor:pointer;overflow-wrap:anywhere}\n & .go-burst{font-size:13px;padding-left:10px;border-left:2px solid var(--line)}\n & .go-burst summary span{display:inline-block;border-radius:50%;background:var(--gold);width:8px;height:8px;margin:0 9px}\n & .go-burst summary .talk{background:var(--blue)}\n & .go-burst>small{display:block;margin-top:9px;border-bottom:1px dashed var(--line)}\n & .go-file-image{max-width:100%;max-height:62dvh;object-fit:contain}\n}\n.gohive {\n & .go-to{touch-action:none;user-select:none}\n & .go-recipient .go-menu{left:0;bottom:60px;max-height:52dvh;overflow:auto}\n & .go-dial button{position:fixed;transform:translate(-50%,-50%);z-index:15;border-radius:22px;background:var(--paper);height:42px;min-width:42px;color:var(--blue);font-weight:700;display:grid;place-items:center}\n & .go-dial small{position:absolute;bottom:100%;padding:2px 6px;border-radius:9px;background:var(--paper);white-space:nowrap}\n & .go-dial button:is(:hover,[aria-pressed=true]){outline:3px solid var(--blue)}\n & .go-recipient .go-to{max-width:115px;overflow:hidden;text-overflow:ellipsis}\n}\n@media(prefers-reduced-motion:no-preference){\n .gohive .go-cell.hot .go-spin{animation:go-spin 2s linear infinite}\n .gohive .go-meter [data-kind=doing] i{background:linear-gradient(90deg,var(--gold),#ffe1a8,var(--gold));background-size:200% 100%;animation:go-sweep 1.9s linear infinite}\n}\n@keyframes go-spin{to{stroke-dashoffset:-100}}\n@keyframes go-sweep{to{background-position:200% 0}}\n.gohive .go-compose:has(.go-dial){backdrop-filter:none;background:var(--paper)}\n.gohive .go-dial button{box-shadow:0 2px 10px var(--shade);border:1px solid var(--line)}\n.gohive .go-dial button small{left:44px;bottom:10px}\n.gohive .go-dial button:first-child small{left:auto;bottom:44px}\n.gohive .go-dial-mask{position:fixed;inset:0;background:#1d29493d;backdrop-filter:blur(4px);z-index:14}\n';
+var panel_default = '.gohive {\n --ink:#1d222e;--sub:#51596a;--muted:#626977;--blue:#4968bb;--gold:#de941b;--track:#ccd5ea;--soft:#1735720c;--active:#4c6bba19;--glass:#ffffffa6;--paper:#f9faff;--cell:#fff;--net:#839ada35;--rim:#a5b3d250;--line:#2e3c5814;--shade:#1b29471a;--good:#347557;--shadow:0 8px 0 var(--shade),0 1px 2px #0001;--sheet:#e8edf7;\n --sky:radial-gradient(ellipse 84% 103% at 93% 0%,#cfdcfdd9,transparent 77%),radial-gradient(ellipse 95% 85% at 7% 100%,#e7e4f5,transparent 68%),linear-gradient(#ebf1fd,#f7f8fc);\n position:fixed;inset:0;z-index:140;isolation:isolate;display:flex;flex-direction:column;background:var(--sky);color:var(--ink);font:450 14px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;text-align:left;overflow:hidden;letter-spacing:.01em;user-select:none;color-scheme:light;\n}\n.gohive[data-palette=dark]{--ink:#e7eaf2;--sub:#c2c7d3;--muted:#a4acba;--blue:#9eb8ff;--gold:#e7ac44;--track:#454c5e;--soft:#dde6ff10;--active:#8faffc2a;--glass:#ffffff12;--paper:#2e3340;--cell:#3b4459;--net:#849bd32e;--rim:#ffffff19;--line:#d3ddfd17;--shade:#11182733;--good:#86ccad;--sheet:#252b37;--sky:radial-gradient(ellipse 84% 103% at 93% 0%,#2d384fcc,transparent 77%),radial-gradient(ellipse 90% 75% at 4% 100%,#262738,transparent 68%),linear-gradient(#1d222b,#1e1e25);color-scheme:dark;}\n@media(prefers-color-scheme:dark){.gohive[data-palette=auto]{--ink:#e7eaf2;--sub:#c2c7d3;--muted:#a4acba;--blue:#9eb8ff;--gold:#e7ac44;--track:#454c5e;--soft:#dde6ff10;--active:#8faffc2a;--glass:#ffffff12;--paper:#2e3340;--cell:#3b4459;--net:#849bd32e;--rim:#ffffff19;--line:#d3ddfd17;--shade:#11182733;--good:#86ccad;--sheet:#252b37;--sky:radial-gradient(ellipse 84% 103% at 93% 0%,#2d384fcc,transparent 77%),radial-gradient(ellipse 90% 75% at 4% 100%,#262738,transparent 68%),linear-gradient(#1d222b,#1e1e25);color-scheme:dark;}}\n.gohive {\n & *,& *:before,& *:after{box-sizing:border-box;min-width:0;scrollbar-width:thin;scrollbar-color:transparent transparent}\n & *.scroll:hover,& dialog:hover{scrollbar-color:var(--rim) transparent}\n & button,& input,& textarea{font:inherit;color:inherit;letter-spacing:inherit;background:none;outline:0;border:none;margin:0;text-align:inherit;box-shadow:none;padding:0;cursor:pointer;border-radius:9px;white-space:normal;transition:background-color .13s,transform .13s}\n & input,& textarea{cursor:text;user-select:text}\n & button:hover:not(:disabled){background-color:var(--soft)}\n & button:active:not(:disabled){scale:.985}\n & button:disabled{cursor:default}\n & button[aria-label]{display:inline-flex;justify-content:center;align-items:center;min-width:26px;min-height:26px}\n & :is(button,input,textarea,[tabindex]):focus-visible{outline:2px solid var(--blue);outline-offset:-2px}\n & small,.small{font-size:12px;color:var(--muted);font-weight:500;line-height:1.5}\n & h1,& h2,& h3,& b,& strong{margin:0;font-weight:650}\n & h1{font-size:26px}\n & h2{font-size:18px;line-height:25px}\n & h3{font-size:15px;color:var(--sub)}\n & p{line-height:1.65;color:var(--sub);margin:10px 0}\n & svg{flex:none}\n & img{pointer-events:none}\n & .row{display:flex;align-items:center;gap:8px}\n & .wrap{flex-wrap:wrap}\n & .full{width:100%}\n & .cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n & .grow{flex:1;min-height:0}\n & .line{display:block}\n & .blue{color:var(--blue)}\n & .pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;word-break:break-word}\n & .scroll{overflow:auto;min-height:0;overscroll-behavior:contain}\n & .glass,& .lift{background:var(--glass);border:1px solid #ffffff14;border-radius:20px}\n & .lift{border-radius:30px;box-shadow:var(--shadow);backdrop-filter:blur(20px)}\n & .round{height:44px;width:44px;border-radius:50%;flex-shrink:0}\n & .dot{background:var(--blue);opacity:.66;width:7px;height:7px;border-radius:50%;display:inline-block;flex-shrink:0}\n & .dot.good{background:var(--good);opacity:1}\n & .chip{display:inline-flex;align-items:center;justify-content:center;gap:5px;border-radius:30px;padding:6px 11px;font-size:13px;background:var(--glass);white-space:nowrap;line-height:1.45;min-height:28px}\n & .chip.ink,& .chip.ink:hover:not(:disabled){background:var(--ink);color:var(--paper);font-weight:620}\n & .chip.on,& .chip[aria-pressed=true]{background:var(--active);color:var(--blue);font-weight:640}\n & .chip[disabled]{opacity:.52}\n & .go-av{display:inline-flex;vertical-align:middle;align-items:center;justify-content:center;flex:none;border-radius:30%;background:var(--soft);box-shadow:inset 0 0 0 .5px var(--line);color:var(--sub)}\n & .go-av img{width:78%;height:78%;object-fit:contain}\n & .go-av.bare{background:none;box-shadow:none}\n & .go-av.bare img{width:100%;height:100%}\n & .go-titlebar{height:40px;padding:0 16px 0 96px;flex:none;position:relative;-webkit-app-region:drag;gap:11px;color:var(--sub)}\n & .go-titlebar button{ -webkit-app-region:no-drag}\n & .go-find{position:absolute;left:50%;transform:translateX(-50%);background:var(--glass);height:28px;border-radius:10px;width:min(380px,36vw);padding:0 10px;font-size:13px}\n & .go-find small{font-size:11px;background:var(--paper);padding:0 6px;border-radius:5px}\n & .go-exit{font-size:12px;line-height:22px;gap:4px;padding:0 10px;border-radius:8px}\n & .go-exit{display:flex!important;padding:0 6px}\n & .go-surface{display:flex;flex:1;min-height:0}\n & main{display:flex;flex-direction:column;position:relative;flex:1;min-height:0;container-type:inline-size}\n & .go-side{width:285px;border-right:1px solid var(--line);padding:4px 10px 0;display:flex;flex-direction:column}\n & .go-side nav{padding-bottom:9px}\n & .go-side nav button{height:36px;gap:12px;padding:0 10px 0 14px;margin-bottom:2px;font-size:14px;color:var(--sub);border-radius:10px}\n & .go-side .selected{color:var(--ink);background:var(--active);font-weight:650;box-shadow:inset 0 0 0 .6px #647ed427}\n & .go-tools{padding:10px 0;border-block:1px solid var(--line);gap:5px}\n & .go-tools .chip{font-size:12px;min-height:27px;padding:3px 7px;gap:3px;background-color:transparent;border:1px solid var(--line)}\n & .go-tools .chip.ink{background:var(--ink)}\n & .go-recent{height:44px;color:var(--sub);font-size:12px;padding:0 0 0 10px;gap:5px}\n & .go-filters{gap:4px;margin-bottom:8px}\n & .go-filters .chip{padding:4px 8px;font-size:12px;min-height:27px}\n & .go-side .scroll small.line{margin:19px 10px 4px;font-weight:630}\n & .go-recentrow{height:44px;font-size:15px;padding:0 10px;border-radius:13px}\n & .go-foot{border-top:1px solid var(--line);gap:15px;padding:12px 1px 14px 19px;font-size:12px}\n & .go-foot small{font-size:11px}\n & .go-overview{flex:1;width:100%;max-width:1760px;margin:auto;display:grid;grid-template-columns:clamp(256px,22cqw,340px) minmax(0,1fr) clamp(280px,24cqw,400px);gap:28px;padding:18px 28px 0;min-height:0}\n & .go-groups,& .go-news,& .go-center{display:flex;flex-direction:column;min-height:0;position:relative}\n & .go-heading{height:65px;flex:none}\n & .go-heading small{display:block;color:var(--sub);font-size:12.5px}\n & .go-label{height:28px;line-height:28px;margin-bottom:8px;flex:none}\n & .go-label small{font-weight:650}\n & .go-news{padding-top:65px}\n & .go-group{display:block;padding:12px 13px;margin-bottom:10px;width:100%;border-radius:20px}\n & button.glass:hover:not(:disabled),& button.lift:hover:not(:disabled){background:var(--paper)}\n & .go-meter{display:flex;height:4px;margin:9px 0 10px;gap:3px}\n & .go-meter span{border-radius:4px;flex:1;overflow:hidden;background:var(--track)}\n & .go-meter i{display:block;height:100%;background:var(--gold)}\n & .go-meter [data-kind=doing] i{background:linear-gradient(90deg,#eec477,var(--gold))}\n & .go-meter [data-kind=need] i{background:var(--blue)}\n & .go-seat{height:23px;font-size:13px;gap:8px}\n & .go-seat span.cut{color:var(--sub);font-size:12px}\n & .go-last{font-size:12px;color:var(--sub);margin-top:9px;line-height:17px}\n & .go-add{display:flex;width:100%;justify-content:center;align-items:center;border:1px solid var(--line);color:var(--blue);font-weight:650;height:44px;gap:6px;border-radius:30px;margin:10px 0}\n & .go-empty{padding:12px;font-size:13px;display:block;text-align:center;width:100%;color:var(--sub)}\n & .go-event{display:flex;align-items:center;gap:2px;width:100%;height:36px}\n & .go-event>.cut{margin:0 10px;line-height:22px}\n & .go-event small{font-size:11px;white-space:nowrap}\n & .go-event svg{color:var(--sub)}\n & .go-map{position:relative;flex:1;isolation:isolate;overflow:hidden}\n & .go-net,& .go-layer{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}\n & .go-over{z-index:2}\n & .go-cell,& .go-device{position:absolute;transform:translate(-50%,-50%);display:flex;justify-content:center;align-items:center;border-radius:50%}\n & .go-cell{z-index:1;transition:opacity .15s ease}\n & .go-cell .go-av{position:relative;transition:transform .16s ease}\n & .go-cell.asked .go-av{transform:translateY(-18%)}\n & .go-cell:hover:not(:disabled){background:none}\n & .go-cell:hover:not(:disabled) .go-av{transform:scale(1.07)}\n & .go-cell.asked:hover:not(:disabled) .go-av{transform:translateY(-18%) scale(1.07)}\n & .go-device{z-index:3;color:var(--sub);background:var(--glass);border-radius:20px;border:1px solid var(--line);font-size:12px;padding:3px 8px;gap:4px;white-space:nowrap;font-weight:650;line-height:17px}\n & .go-device:hover:not(:disabled){background:var(--paper)}\n & .go-device strong,& .go-note strong{color:var(--gold)}\n & .go-device .dot{height:6px;width:6px}\n & .go-captions{position:absolute;inset:0;pointer-events:none;z-index:4;overflow:hidden}\n & .go-capslot{position:absolute;display:flex;pointer-events:none}\n & .go-caption{max-width:100%;background:var(--paper);border:1px solid var(--rim);border-radius:13px;padding:6px 10px;box-shadow:0 6px 18px var(--shade);color:var(--ink);font-size:12px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;animation:go-caption var(--cap-ms,3000ms) ease both}\n & .go-caption.note{padding:4px 10px;color:var(--gold);font-weight:620;font-size:11.5px;-webkit-line-clamp:1}\n & .go-timeline{padding:8px 13px 10px;margin:8px 0 22px;flex:none}\n & .go-timeline .row{height:28px}\n & .go-timeline small{font-weight:600}\n & .go-bars{display:flex;align-items:flex-end;gap:2px;height:30px;cursor:ew-resize;touch-action:none;position:relative}\n & .go-bars i{flex:1;border-radius:2px;pointer-events:none}\n & .go-bars em{position:absolute;bottom:0;width:2px;height:25px;border-radius:2px;background:var(--blue)}\n & .go-float{position:absolute;bottom:22px;left:0;right:0;padding:16px;background:var(--paper);box-shadow:var(--shadow);z-index:4;max-height:82%;overflow:auto}\n & .go-float .row+.row{margin-top:12px}\n & .go-inset{background:var(--soft);padding:10px;border-radius:14px;margin:9px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}\n & .go-inset .row{margin-top:7px}\n & .pulse{animation:go-link 1.6s infinite linear}\n\n & .go-room{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:32px;padding:6px 16px 10px 28px;min-height:0;flex:1}\n & .go-chat{display:flex;flex-direction:column;min-height:0;width:100%;max-width:870px;margin:0 auto;position:relative}\n & .go-chat header{height:52px;gap:9px;flex:none;padding-right:12px}\n & .go-name{padding:5px 15px;text-align:left;max-width:calc(100% - 57px)}\n & .go-name b{display:block;font-size:16px}\n & .go-name small{display:block;font-size:12px;color:var(--sub)}\n & .go-log{margin:6px -3px 0;padding:0 8px 12px}\n & .go-note{text-align:center;font-size:12px;color:var(--sub);margin:11px 0 5px}\n & .go-note button{display:inline-flex;align-items:center;gap:5px;max-width:100%;overflow-wrap:anywhere}\n & .go-note .row{justify-content:center;gap:6px;margin:5px 0 12px}\n & .go-note .chip{font-size:12px;background:var(--soft);font-weight:580;padding:3px 7px;min-height:26px}\n & .go-speech{display:flex;flex-direction:column;align-items:flex-start;gap:7px;margin-top:14px}\n & .go-speech .row{gap:8px}\n & .go-speech small{font-size:11px}\n & .go-bubble{max-width:95%;background:var(--glass);padding:10px 13px;border-radius:4px 20px 20px 20px;font-size:14px;line-height:1.55}\n & .go-speech.mine{align-items:flex-end;margin-bottom:15px}\n & .mine .go-bubble{background:var(--active);border-radius:20px 5px 20px 20px}\n & .go-quote{border-left:2px solid var(--track);padding-left:7px;color:var(--sub);font-size:12px;margin-bottom:6px}\n & .mention{display:inline-flex;align-items:center;gap:4px;color:var(--blue);background:var(--active);border-radius:7px;padding:0 6px;margin-right:6px;font-weight:650}\n & .go-original{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--sub);margin-top:4px}\n & .go-dock{position:relative;display:grid;gap:11px;padding-top:6px}\n & .go-doing{font-size:12px}\n & .go-doing button{padding:6px 10px;gap:10px}\n & .go-doing .go-av{border-radius:50%;box-shadow:0 0 0 1px var(--gold)}\n & .go-doing+button.round{height:36px;width:36px}\n & .go-compose{min-height:54px;padding:6px 6px 6px 17px}\n & .go-compose textarea{flex:1;resize:vertical;padding:6px 0;max-height:25vh}\n & .go-compose .round{height:40px;width:40px;border:1px solid var(--line);color:var(--sub)}\n & .go-compose .round:disabled{opacity:.5}\n & .go-placeholder{color:var(--muted);height:36px}\n & .go-to{font-weight:600;color:var(--blue)}\n & .go-menu{position:absolute;bottom:64px;z-index:4;background:var(--paper);border-radius:16px;padding:7px}\n & .go-menu button{padding:8px 15px;width:100%}\n & .go-boardcol{display:flex;flex-direction:column;align-items:flex-end;gap:14px;padding:4px 16px 0;min-height:0}\n & .go-members{display:flex;align-items:center;min-height:44px;padding:5px 8px 5px 15px}\n & .go-members .go-av{margin-left:-8px;border:1px solid var(--glass)}\n & .go-board{width:100%;padding:9px 14px 5px;border-radius:20px}\n & .go-board>.row{height:24px;gap:6px}\n & .go-board>.go-meter{margin:5px 0 16px}\n & .go-task>button{height:34px;gap:9px}\n & .go-task>button small{max-width:38%}\n & .go-taskbody{padding:2px 0 7px 23px;overflow-wrap:anywhere;font-size:13px}\n & .go-taskbody .pre{margin:6px 0}\n & .go-status{height:16px;width:16px;flex:none;display:inline-grid;place-items:center;border-radius:50%;border:1.6px dashed var(--muted);color:var(--gold);font-weight:650;font-size:12px}\n & .go-status.done{border:1.7px solid var(--gold)}\n & .go-status.doing{border:1.6px solid var(--rim);border-top-color:var(--gold);border-right-color:var(--gold)}\n & .go-status.need{color:var(--blue);border:1.6px solid currentColor}\n & .strike{text-decoration:line-through;color:var(--muted)}\n & .go-steps{display:flex;gap:5px;flex-wrap:wrap;margin:5px 0}\n & .go-steps span{background:var(--active);border-radius:14px;padding:2px 8px;font-size:12px;font-weight:650;color:var(--sub)}\n & .go-steps .past{background:none;box-shadow:inset 0 0 0 1px var(--rim);text-decoration:line-through}\n & .go-steps .active{background:var(--gold);color:#fff}\n & .go-addtask{height:34px;gap:9px;width:100%;color:var(--sub);font-size:13px}\n & .go-extra{margin:60px auto 0;padding:0 16px 36px;max-width:720px;width:100%}\n & .go-extra>.glass{padding:12px 16px;margin:20px -6px}\n & .go-info{padding:13px 6px;gap:13px;font-size:15px}\n & .go-extra .go-info small{margin-top:3px}\n & .go-dialog{position:fixed;inset:0;margin:auto;padding:0 22px 21px;width:min(452px,calc(100vw - 28px));max-width:98%;max-height:calc(100dvh - 56px);overflow:auto;background:var(--sheet);border:none;border-radius:27px;color:var(--ink);box-shadow:0 20px 90px #14245133;overscroll-behavior:contain}\n & .go-dialog::backdrop{background:#16234558;backdrop-filter:blur(4px)}\n & .go-dialogtop{min-height:61px;background:var(--sheet);position:sticky;top:0;z-index:2}\n & .go-dialogtop button{background:var(--soft);border-radius:50%}\n & .go-form{display:flex;flex-direction:column;gap:10px}\n & .go-form>textarea,& input{background:var(--glass);border-radius:17px;padding:14px 15px;width:100%;font-size:15px;resize:vertical;min-height:50px}\n & .go-form>textarea{min-height:94px;max-height:175px}\n & .go-form h3{margin:4px 3px 0;font-size:14px}\n & .go-form h3 small{margin-left:4px}\n & .go-form .chip{font-weight:600;padding:6px 10px;gap:7px}\n & .go-modes{display:grid;grid-template-columns:1fr 1fr;gap:10px}\n & .go-modes button{display:flex;flex-direction:column;align-items:flex-start;background:var(--glass);border-radius:14px;padding:9px 11px;border:1px solid transparent}\n & .go-modes button[aria-pressed=true]{border-color:var(--blue);background:var(--active);color:var(--blue)}\n & .go-modes button span{font-size:12px;color:var(--sub);margin-top:2px}\n & .go-modes button b{margin-top:5px}\n & .go-modes button svg{opacity:.58}\n & .go-modes button[aria-pressed=true] svg{opacity:1}\n & .go-modeslist{padding:3px 12px;border-radius:16px}\n & .go-modeslist .row{height:40px}\n & .go-modeslist .row+.row{border-top:1px solid var(--line)}\n & .go-modeslist .chip{font-size:12px;color:var(--sub);background:var(--soft);padding:4px 10px}\n & .go-form .go-bottom{margin:0 -4px -12px;padding:10px 4px 7px;position:sticky;bottom:-13px;z-index:1;background:var(--sheet);border-top:1px solid var(--line)}\n & .go-form .go-bottom .chip{white-space:normal}\n & .go-news .scroll{padding-bottom:115px}\n & .go-chat .round,& .go-task .go-status,& .go-name,& .go-chip,& .chip,& .go-add,& .go-members,& .go-device,& .go-compose{corner-shape:round}\n & .go-dialog{scroll-padding:66px 0 78px}\n & .go-action{background:var(--ink);color:var(--paper);padding:10px 20px;border-radius:30px;font-weight:620}\n & .go-action:hover:not(:disabled){background:var(--blue);color:var(--paper)}\n & .go-action:disabled{opacity:.33}\n & .go-confirm{max-height:28vh;overflow:auto;padding:16px}\n & .go-results{margin-top:12px}\n & .go-results button{padding:12px 9px}\n & .go-results:not(:empty)+.go-none{display:none}\n & .go-loader{display:grid;justify-items:center;gap:15px;margin:auto}\n & .go-error{position:absolute;left:50%;top:50px;transform:translateX(-50%);padding:12px 18px;background:var(--paper);border-radius:16px;box-shadow:var(--shadow);width:max-content;max-width:88%;z-index:5;overflow-wrap:anywhere}\n & .error,& .go-error{color:#c45240}\n}\n@keyframes go-link{to{stroke-dashoffset:-52}}\n@keyframes go-caption{0%{opacity:0;transform:translateY(8px) scale(.88)}10%{opacity:1;transform:translateY(0) scale(1)}88%{opacity:1;transform:translateY(0) scale(1)}100%{opacity:0;transform:translateY(-4px) scale(1)}}\n@media(prefers-reduced-motion:reduce){.gohive .pulse,.gohive .go-caption{animation:none}}\n@media(max-height:875px){\n .gohive .go-dialog .go-form{gap:8px}\n .gohive .go-dialog .go-dialogtop{min-height:52px}\n .gohive .go-dialog .go-modes button{padding:7px 10px}\n .gohive .go-dialog .go-modeslist .row{height:36px}\n .gohive .go-dialog .go-form>textarea{min-height:80px;line-height:1.35;padding:11px 13px}\n .gohive .go-dialog .go-form .go-modes button svg{height:47px}\n}\n@media(max-width:1190px){.gohive .go-side{width:234px}}\n@media(max-width:980px){.gohive .go-side{width:217px}.gohive .go-titlebar{padding-left:86px}.gohive .go-filters{gap:2px}.gohive .go-filters .chip{font-size:11px;padding-inline:6px}}\n@media(max-width:810px){.gohive .go-side{position:absolute;z-index:10;left:0;top:40px;bottom:0;width:265px;background:var(--sheet);box-shadow:0 14px 40px var(--shade)}}\n@media(max-width:695px){.gohive .go-find{position:static;transform:none;width:auto}.gohive .go-find small,.gohive .go-find span{display:none}.gohive .go-titlebar{gap:3px;padding-right:5px}}\n@container(max-width:885px){\n .gohive .go-overview{grid-template-columns:clamp(198px,26cqw,245px) 1fr clamp(185px,26cqw,255px);padding:14px 16px 0;gap:16px}\n .gohive .go-room{grid-template-columns:minmax(0,1fr) 280px;gap:15px;padding-inline:14px}\n .gohive .go-boardcol{padding-inline:0}\n}\n@container(max-width:683px){\n .gohive .go-overview{display:flex;flex-direction:column;overflow:auto;padding-top:12px}\n .gohive .go-heading{position:absolute;top:12px;left:15px}\n .gohive .go-center{order:-1;height:410px;flex:none;margin-top:38px}\n .gohive .go-map{min-height:270px}\n .gohive .go-groups,.gohive .go-news{position:static;padding:0;flex:none}\n .gohive .go-timeline{margin-bottom:0}\n .gohive .go-room{display:flex;flex-direction:column;gap:10px}\n .gohive .go-chat{flex:1}\n .gohive .go-boardcol{max-height:31%;flex:none}\n .gohive .go-members{position:absolute;top:8px;right:15px}\n .gohive .go-chat header{margin-right:95px}\n .gohive .go-board{border-radius:16px}\n}\n.gohive {\n & select{color:var(--ink);font:inherit;font-size:13px;border-radius:9px;padding:5px 7px;border:1px solid var(--rim);background:var(--paper);max-width:100%}\n & .go-trust{margin:18px 0;cursor:pointer}\n & .go-trust input[type=checkbox]{width:17px;height:17px;min-height:0;accent-color:var(--blue);cursor:pointer;padding:0;appearance:auto}\n & .go-path{font-size:13px;border-radius:12px;padding:10px 12px;min-height:40px}\n & .go-pair textarea{width:100%;padding:10px;resize:none;word-break:break-all;background:var(--soft);border-radius:10px;margin:10px 0}\n & .go-pair svg{display:block;max-width:100%;margin:16px auto}\n & .go-files .chip{max-width:100%;display:block}\n & .go-files input[hidden]{display:none}\n & .go-dock .go-files{max-height:90px;overflow:auto}\n & .go-extra .chip:disabled{opacity:.55}\n & .go-device{max-width:175px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}\n}\n.gohive .go-summary{margin:15px 0;padding:12px 15px;overflow:auto;max-height:32vh;overflow-wrap:anywhere;user-select:text}\n.gohive .go-defaults{margin:14px 0}\n.gohive .go-defaults summary{cursor:pointer;color:var(--blue)}\n.gohive .go-defaults>*{display:block;margin-top:8px}\n.gohive .go-defaults .row{display:flex}\n.gohive .go-status.failed{color:#cf4942;border:1px solid currentColor}\n.gohive {\n & .go-dialog:has(.go-choice){width:min(534px,calc(100vw - 28px))}\n & .go-choicebox{flex:1 0 100%}\n & .go-choicecard{padding:13px 14px;border-radius:15px;margin:10px 0}\n & .go-choices .go-choicecard{margin:0 0 8px}\n & .go-choice{display:grid;grid-template-columns:minmax(0,1fr) minmax(114px,30%);gap:10px;margin:9px 0}\n & .go-choice label{color:var(--sub);font-size:12px;display:flex;gap:4px;flex-direction:column}\n & .go-choice select{width:100%;min-height:35px;cursor:pointer;padding-inline:9px;text-overflow:ellipsis}\n & .go-choice select:disabled{cursor:default;opacity:.68}\n & .go-choice select:focus-visible,& .go-choicecard select:focus-visible{outline:2px solid var(--blue);outline-offset:1px}\n & .go-modelstamp{color:var(--blue);font-size:13px;max-width:57%;border-radius:8px;background:var(--active);padding:4px 9px}\n & .go-speech .go-modelstamp{font-size:11px;padding:2px 5px;max-width:49%}\n & .go-blank{display:grid;justify-items:center;align-content:center;gap:9px;min-height:190px;color:var(--sub);text-align:center}\n & .go-members.go-roster{width:100%;padding:8px 13px;display:block;border-radius:17px;max-height:27%;flex-shrink:0;overflow:auto;text-align:left}\n & .go-roster>.row{font-size:12px;gap:6px;min-height:28px}\n & .go-roster>.row>span.cut{flex:none}\n & .go-roster .go-av{margin:0}\n & .go-roster small{font-size:11px;text-align:right;color:var(--blue)}\n & .go-info:has(.go-choicebox){border-top:1px solid var(--line);gap:7px}\n & .go-form .go-path{font-size:14px}\n & .go-choicecard .chip{font-size:12px}\n}\n@container(max-width:683px){\n .gohive .go-members.go-roster{display:flex;position:static;max-height:46px;gap:16px;overflow-x:auto;justify-content:flex-start}\n .gohive .go-members.go-roster>.row{flex:none;max-width:235px}\n .gohive .go-room:has(.go-roster) header{margin-right:0}\n .gohive .go-boardcol:has(.go-roster){gap:8px;max-height:36%}\n .gohive .go-extra .go-info{flex-wrap:wrap;gap:6px}\n .gohive .go-extra .go-modelstamp{order:5;max-width:100%;flex:1 0 90%}\n}\n@media(max-width:435px){\n .gohive .go-choice{grid-template-columns:1fr}\n .gohive .go-dialog{padding-inline:14px}\n}\n\n.gohive {\n & .go-titlebar .go-fold{width:32px;height:30px;border-radius:8px;color:var(--ink)}\n & .go-fold[aria-expanded=true]{background:var(--soft)}\n & .go-chat header .go-name{max-width:calc(100% - 160px)}\n & .go-process,& .go-review{flex:none}\n & .go-review{padding:10px 14px;font-size:13px}\n & .go-switch{border-radius:18px;background:var(--soft);padding:3px;gap:2px}\n & .go-switch button{border-radius:16px;padding:4px 12px;font-size:13px;color:var(--sub)}\n & .go-switch button[aria-pressed=true]{color:var(--blue);background:var(--glass);font-weight:650}\n & .go-switch button:disabled{opacity:.55}\n & .go-tools .go-files{flex:1}\n & .go-log{padding:0 4px 14px;margin-inline:0;scrollbar-gutter:stable}\n & .go-speech>.row{flex-wrap:wrap;max-width:100%}\n & .go-bubble{padding:13px 16px;user-select:text;overflow-wrap:anywhere}\n & .go-speech:not(.mine) .go-bubble{max-width:100%}\n & .synthesis .go-bubble{box-shadow:inset 3px 0 var(--blue);border-radius:4px 16px 16px 4px}\n & .go-original{font-size:13px;color:var(--blue);margin-top:9px;padding:3px 0}\n & .go-md{display:flow-root;user-select:text;line-height:1.72;overflow-wrap:anywhere;white-space:normal;color:var(--ink)}\n & .go-md p{color:inherit;line-height:inherit;margin:.68em 0}\n & .go-md :is(h2,h3,h4,h5,h6){margin:1em 0 .35em;line-height:1.45;font-size:1.05em;color:inherit;font-weight:650}\n & .go-md h2{font-size:1.24em}\n & .go-md h3{font-size:1.13em}\n & .go-md :is(ul,ol){margin:.5em 0;padding-left:1.5em}\n & .go-md ul{list-style:disc}\n & .go-md ol{list-style:decimal}\n & .go-md li{margin:.2em 0}\n & .go-md blockquote{margin:.7em 0;padding:.15em 1em;border-left:3px solid var(--blue);color:var(--sub)}\n & .go-md code{background:var(--soft);padding:.15em .36em;border-radius:4px;font: .91em/1.55 ui-monospace,monospace}\n & .go-md pre,& .go-table{max-width:100%;overflow:auto;scrollbar-color:var(--rim) transparent;border-radius:10px;margin:.85em 0}\n & .go-md pre{background:var(--soft);padding:12px;white-space:pre;overflow-wrap:normal}\n & .go-md pre code{background:none;padding:0}\n & .go-md a{text-decoration:underline;text-underline-offset:3px;color:var(--blue)}\n & .go-md hr{margin:1em auto;border:0;border-top:1px solid var(--rim)}\n & .go-table{border:1px solid var(--rim)}\n & .go-table table{width:100%;border-collapse:collapse;font:inherit;font-size:.95em;line-height:1.62;color:inherit}\n & .go-table :is(th,td){padding:8px 10px;min-width:8em;vertical-align:top;border:1px solid var(--line)}\n & .go-table th{background:var(--active);font-weight:650}\n & .go-table tr:nth-child(even){background:var(--soft)}\n & .go-md>:first-child{margin-top:0}\n & .go-md>:last-child{margin-bottom:0}\n & .go-trace{max-height:180px;margin:0;padding-left:26px;color:var(--sub);overflow-wrap:anywhere;user-select:text}\n & .go-receipt{border-radius:12px;background:var(--glass);padding:9px 12px;overflow-wrap:anywhere;text-align:left;font-size:13px}\n & .go-receipt summary{cursor:pointer;color:var(--blue)}\n & .go-receipt[open] summary{margin-bottom:.6em}\n & .go-note .go-receipt{margin:6px auto;max-width:94%;width:fit-content}\n & .go-note .go-receipt[open]{width:100%}\n & .go-dialog:has(.go-receipt){width:min(620px,calc(100vw - 28px))}\n & .go-question{max-height:115px;overflow:auto;overflow-wrap:anywhere;color:var(--sub)}\n & .go-source{padding:10px 12px;background:var(--glass);border-radius:12px}\n & .go-source[aria-pressed=true]{background:var(--active);color:var(--blue)}\n & .go-source span{margin-top:4px;color:var(--sub);font-size:12px}\n}\n\n.gohive .go-boardcol .go-board{min-height:76px}\n.gohive .go-boardcol .go-recent-recap{align-self:stretch}\n.gohive .go-question{max-height:145px}\n@container(max-width:683px){\n .gohive .go-boardcol .go-recent-recap{display:none}\n}\n\n.gohive .go-session-id{user-select:text;overflow-wrap:anywhere}\n.gohive .go-speaker{padding:3px 4px;margin-left:-4px}\n\n.gohive {\n & .go-board>.go-meter{margin-bottom:8px}\n & .go-boardcol .go-board{min-height:98px;scroll-padding:10px}\n & .go-board .go-job{height:33px;padding:0 6px;border-radius:9px;font-size:13px}\n & .go-job:is(:hover,:focus),& .go-live:hover,& .go-ref:hover,& .go-task:has(.go-taskbody){background:var(--active)}\n & .go-job.doing,& .go-job.doing small{color:var(--blue);font-weight:600}\n & .go-jobmark{display:inline-block;flex:none;width:8px;height:8px;border-radius:50%;background:var(--gold)}\n & .go-job.done .go-jobmark{background:#309673}\n & .go-job.doing .go-jobmark,& .go-process .go-jobmark{background:var(--blue);box-shadow:0 0 0 4px var(--active)}\n & .go-job.failed .go-jobmark,& .go-job.missing .go-jobmark{background:#d65d52}\n & .go-task{padding:0 5px;border-radius:10px}\n & .go-pending{padding:10px 14px;border-radius:18px;max-height:24dvh;overflow-wrap:anywhere;font-size:13px}\n & .go-news .go-pending{max-height:none;padding:9px}\n & .go-dock{grid-template-columns:minmax(0,1fr);gap:8px}\n & .go-doing{max-height:17dvh;border-radius:17px}\n & .go-live{padding:8px;text-align:left;border-radius:12px;font-size:13px}\n & .go-live small.line{margin:4px 0 0}\n & .go-dialog:has(.go-tabs,.go-file-image){width:min(640px,calc(100vw - 28px))}\n & .go-figures{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}\n & .go-figures div{display:grid;gap:3px;padding:12px;border-radius:16px;background:var(--active)}\n & .go-figures b{font-size:16px}\n & .go-record{border-radius:17px;padding:14px;display:grid;grid-template-columns:minmax(0,1fr);gap:10px;font-size:14px;overflow-wrap:anywhere}\n & .go-record p{margin:0}\n & .go-ref{max-width:100%;padding:7px;border-radius:8px;color:var(--blue);font-size:13px;text-align:left}\n & .go-form summary{cursor:pointer;overflow-wrap:anywhere}\n & .go-burst{font-size:13px;padding-left:10px;border-left:2px solid var(--line)}\n & .go-burst summary span{display:inline-block;border-radius:50%;background:var(--gold);width:8px;height:8px;margin:0 9px}\n & .go-burst summary .talk{background:var(--blue)}\n & .go-burst>small{display:block;margin-top:9px;border-bottom:1px dashed var(--line)}\n & .go-file-image{max-width:100%;max-height:62dvh;object-fit:contain}\n}\n.gohive {\n & .go-to{touch-action:none;user-select:none}\n & .go-recipient .go-menu{left:0;bottom:60px;max-height:52dvh;overflow:auto}\n & .go-dial button{position:fixed;transform:translate(-50%,-50%);z-index:15;border-radius:22px;background:var(--paper);height:42px;min-width:42px;color:var(--blue);font-weight:700;display:grid;place-items:center}\n & .go-dial small{position:absolute;bottom:100%;padding:2px 6px;border-radius:9px;background:var(--paper);white-space:nowrap}\n & .go-dial button:is(:hover,[aria-pressed=true]){outline:3px solid var(--blue)}\n & .go-recipient .go-to{max-width:115px;overflow:hidden;text-overflow:ellipsis}\n}\n@media(prefers-reduced-motion:no-preference){\n .gohive .go-cell.hot .go-spin{animation:go-spin 2s linear infinite}\n .gohive .go-meter [data-kind=doing] i{background:linear-gradient(90deg,var(--gold),#ffe1a8,var(--gold));background-size:200% 100%;animation:go-sweep 1.9s linear infinite}\n}\n@keyframes go-spin{to{stroke-dashoffset:-100}}\n@keyframes go-sweep{to{background-position:200% 0}}\n.gohive .go-compose:has(.go-dial){backdrop-filter:none;background:var(--paper)}\n.gohive .go-dial button{box-shadow:0 2px 10px var(--shade);border:1px solid var(--line)}\n.gohive .go-dial button small{left:44px;bottom:10px}\n.gohive .go-dial button:first-child small{left:auto;bottom:44px}\n.gohive .go-dial-mask{position:fixed;inset:0;background:#1d29493d;backdrop-filter:blur(4px);z-index:14}\n';
+
+// hive-map.jsx
+var React5 = __toESM(require("react"), 1);
 
 // geometry.js
 var clamp = (a, n, b2) => Math.max(a, Math.min(n, b2));
-var positions = [[[0.5, 0.44]], [[0.3, 0.74], [0.64, 0.26]]];
+var positions = [
+  [[0.5, 0.44]],
+  [[0.3, 0.74], [0.64, 0.26]],
+  [[0.24, 0.76], [0.34, 0.3], [0.78, 0.5]],
+  [[0.22, 0.8], [0.32, 0.38], [0.8, 0.56], [0.72, 0.1]],
+  [[0.2, 0.82], [0.3, 0.42], [0.8, 0.66], [0.78, 0.22], [0.36, 0.06]],
+  [[0.18, 0.84], [0.26, 0.46], [0.62, 0.86], [0.8, 0.5], [0.72, 0.1], [0.26, 0.08]]
+];
 var comb = [[0, 0], [1, 0], [0, 1], [1, 1], [-1, 1], [2, 0], [1, -1], [0, -1], [2, -1], [-1, 0]];
 var corners = (x2, y2, r) => Array.from({ length: 6 }, (_2, k2) => [x2 + r * Math.sin(Math.PI * k2 / 3), y2 - r * Math.cos(Math.PI * k2 / 3)]);
-var mid = (a, b2, t = 0.5) => a.map((x2, i) => x2 * (1 - t) + b2[i] * t);
+var mid = (a, b2, t = 0.5) => [a[0] * (1 - t) + b2[0] * t, a[1] * (1 - t) + b2[1] * t];
 var curve = (a, closed) => a.map((p, i) => {
   if (!closed && !i) return "M" + p;
   if (!closed && i === a.length - 1) return "L" + p;
   const t = closed ? 0.28 : 0.42;
   return (i ? "L" : "M") + mid(p, a[(i + a.length - 1) % a.length], t) + " Q" + p + " " + mid(p, a[(i + 1) % a.length], t);
 }).join(" ") + (closed ? "Z" : "");
-function connect(points, groups, r) {
-  if (groups.length < 2) return "";
-  const graph = /* @__PURE__ */ new Map();
-  const key = (p) => p.map(Math.round).join(",");
-  const node = (p) => {
-    if (!graph.has(key(p))) graph.set(key(p), { p, edges: /* @__PURE__ */ new Set() });
-    return graph.get(key(p));
-  };
-  for (const { x: x2, y: y2 } of points) {
-    const six = corners(x2, y2, r).map(node);
-    six.forEach((a, k2) => {
-      const b2 = six[(k2 + 1) % 6];
-      a.edges.add(b2);
-      b2.edges.add(a);
-    });
+var ckey = (p) => Math.round(p[0] + 0.013) + "," + Math.round(p[1] + 0.013);
+var ekey = (a, b2) => a < b2 ? a + "|" + b2 : b2 + "|" + a;
+function traceHex(ctx, x2, y2, r, soft = 0.26) {
+  const pts = corners(x2, y2, r);
+  ctx.beginPath();
+  for (let k2 = 0; k2 < 6; k2++) {
+    const c = pts[k2], from = mid(c, pts[(k2 + 5) % 6], soft), to = mid(c, pts[(k2 + 1) % 6], soft);
+    if (k2 === 0) ctx.moveTo(from[0], from[1]);
+    else ctx.lineTo(from[0], from[1]);
+    ctx.quadraticCurveTo(c[0], c[1], to[0], to[1]);
   }
-  const edge = (g) => g.cells.flatMap(({ x: x2, y: y2 }) => corners(x2, y2, r).map(node));
-  const queue = edge(groups[0]), end = new Set(edge(groups[1]));
-  queue.forEach((q2) => q2.seen = true);
-  for (const a of queue) {
-    if (end.has(a)) {
-      const path = [];
-      for (let t = a; t; t = t.prev) path.unshift(t.p);
-      return curve(path, false);
-    }
-    for (const b2 of a.edges) if (!b2.seen) {
-      const [x2, y2] = mid(a.p, b2.p);
-      if (groups.some((g) => Math.abs(g.x - x2) < 48 && Math.abs(g.y - y2) < 12)) continue;
-      b2.prev = a;
-      b2.seen = true;
-      queue.push(b2);
+  ctx.closePath();
+}
+function makePath(waypoints, links = /* @__PURE__ */ new Set()) {
+  if (!waypoints.length) return { points: [[0, 0]], at: [0], length: 0, links, d: "", pointAt: () => [0, 0], part: () => [] };
+  const pts = [waypoints[0]];
+  for (let i = 1; i < waypoints.length - 1; i++) {
+    const p = waypoints[i], from = mid(p, waypoints[i - 1], 0.42), to = mid(p, waypoints[i + 1], 0.42);
+    for (let k2 = 0; k2 <= 5; k2++) {
+      const t = k2 / 5;
+      pts.push(mid(mid(from, p, t), mid(p, to, t), t));
     }
   }
-  return "";
+  if (waypoints.length > 1) pts.push(waypoints[waypoints.length - 1]);
+  const at2 = [0];
+  for (let i = 1; i < pts.length; i++) at2.push(at2[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const length = at2[at2.length - 1];
+  function pointAt(dist) {
+    if (pts.length < 2) return pts[0];
+    const d = clamp(0, dist, length);
+    let lo = 1, hi = pts.length - 1;
+    while (lo < hi) {
+      const m2 = lo + hi >> 1;
+      if (at2[m2] < d) lo = m2 + 1;
+      else hi = m2;
+    }
+    const span = at2[lo] - at2[lo - 1];
+    return mid(pts[lo - 1], pts[lo], span === 0 ? 0 : (d - at2[lo - 1]) / span);
+  }
+  function part(fromDist, toDist) {
+    const a = clamp(0, fromDist, length), b2 = clamp(0, toDist, length);
+    if (b2 <= a) return [pointAt(a)];
+    const out = [pointAt(a)];
+    for (let i = 0; i < pts.length; i++) if (at2[i] > a && at2[i] < b2) out.push(pts[i]);
+    out.push(pointAt(b2));
+    return out;
+  }
+  return { points: pts, at: at2, length, links, d: waypoints.length > 1 ? curve(waypoints, false) : "", pointAt, part };
+}
+function walk(graph, fromSet, toSet, cost) {
+  const far = /* @__PURE__ */ new Map(), came = /* @__PURE__ */ new Map(), open = new Set(fromSet);
+  for (const k2 of fromSet) far.set(k2, 0);
+  while (open.size) {
+    let at2 = null, best = Infinity;
+    for (const k2 of open) {
+      const d = far.get(k2);
+      if (d < best) {
+        best = d;
+        at2 = k2;
+      }
+    }
+    if (at2 == null) break;
+    if (toSet.has(at2)) {
+      const way = [at2];
+      for (let p = came.get(at2); p != null; p = came.get(p)) way.push(p);
+      return way.reverse();
+    }
+    open.delete(at2);
+    const node = graph.get(at2);
+    if (!node) continue;
+    for (const next of node.edges) {
+      if (!graph.has(next)) continue;
+      const d = best + cost(at2, next);
+      if (d < (far.get(next) ?? Infinity)) {
+        far.set(next, d);
+        came.set(next, at2);
+        open.add(next);
+      }
+    }
+  }
+  for (const k2 of fromSet) return [k2];
+  return [];
 }
 function layout(w, h, devices) {
   w = Math.max(140, w);
@@ -3020,10 +3198,24 @@ function layout(w, h, devices) {
   const r = Math.min(capacity > 10 ? Math.min(w, h - 34) / (3 * Math.sqrt(capacity)) : Infinity, devices.length > 2 ? Math.max(10, Math.min(w, h) / (6 * Math.sqrt(devices.length))) : Infinity, clamp(22, Math.min(w / 15.2, h / 10), 50), Math.max(12, Math.min(w / 8, h / 15)));
   const dx = Math.sqrt(3) * r, dy = r * 1.5, all = [];
   for (let j2 = -1; j2 <= h / dy + 1; j2++) for (let i = -1; i <= w / dx + 1; i++) all.push({ x: (i + Math.abs(j2 % 2) * 0.5) * dx, y: j2 * dy });
-  const taken = [];
+  const graph = /* @__PURE__ */ new Map();
+  const ensure = (p) => {
+    const k2 = ckey(p);
+    if (!graph.has(k2)) graph.set(k2, { p, edges: /* @__PURE__ */ new Set(), devices: /* @__PURE__ */ new Set() });
+    return k2;
+  };
+  for (const { x: x2, y: y2 } of all) {
+    const six = corners(x2, y2, r).map(ensure);
+    for (let k2 = 0; k2 < 6; k2++) {
+      const a = six[k2], b2 = six[(k2 + 1) % 6];
+      graph.get(a).edges.add(b2);
+      graph.get(b2).edges.add(a);
+    }
+  }
+  const taken = [], cellMap = /* @__PURE__ */ new Map(), cornersOf = /* @__PURE__ */ new Map(), nests = [];
   const groups = devices.map((dev, i) => {
     const angle = 2 * Math.PI * i / devices.length;
-    const [a, b2] = positions[devices.length - 1]?.[i] || [0.5 + 0.48 * Math.cos(angle), 0.5 + 0.48 * Math.sin(angle)];
+    const [a, b2] = positions[Math.min(devices.length, positions.length) - 1]?.[i % Math.min(devices.length, positions.length)] || [0.5 + 0.48 * Math.cos(angle), 0.5 + 0.48 * Math.sin(angle)];
     const offsets = pattern.slice(0, dev.cells.length).map(([q2, t]) => ({ x: dx * (q2 + t / 2), y: dy * t }));
     const avg = (k2) => offsets.reduce((s, p) => s + p[k2], 0) / offsets.length;
     const tx = (0.5 + (a - 0.5) * 0.62) * w - avg("x"), ty = (0.5 + (b2 - 0.5) * 0.62) * h - avg("y");
@@ -3033,21 +3225,716 @@ function layout(w, h, devices) {
     const order = [...all].sort((a2, b3) => dist(a2) - dist(b3));
     const cellsAt = (p) => offsets.map((t) => ({ x: p.x + t.x, y: p.y + t.y }));
     const pick = order.find((p) => cellsAt(p).every((t) => inside(t) && free(t))) || order.find((p) => cellsAt(p).every(inside)) || order[0];
-    const cells = cellsAt(pick);
+    const cells = cellsAt(pick).map((pos, idx) => {
+      const key = dev.cells[idx]?.key ?? i + ":" + idx;
+      const six = corners(pos.x, pos.y, r).map(ensure);
+      for (const ck of six) graph.get(ck).devices.add(i);
+      cornersOf.set(key, six);
+      cellMap.set(key, { x: pos.x, y: pos.y, d: i, i: idx, key });
+      return { ...pos, key };
+    });
     taken.push(...cells);
+    const cx = cells.reduce((s, p) => s + p.x, 0) / cells.length, cy = cells.reduce((s, p) => s + p.y, 0) / cells.length;
+    const reach = Math.max(0, ...cells.map((c) => Math.hypot(c.x - cx, c.y - cy))) + r * 2.3;
+    nests.push({ x: cx, y: cy, reach });
     const low = Math.max(...cells.map((c) => c.y)), lower = cells.filter((c) => c.y === low);
     return { cells, x: clamp(66, lower.reduce((s, p) => s + p.x, 0) / lower.length, w - 66), y: low + r + 14 };
   });
   const ghosts = [];
   for (const { x: x2, y: y2 } of all) {
     const d = Math.min(...taken.map((c) => Math.hypot(c.x - x2, c.y - y2)));
-    if (d > 1 && d < 6 * r) ghosts.push({ x: x2, y: y2, fade: (1 - d / (6 * r)) * clamp(0, (y2 + 6) / 60, 1) * clamp(0, (h + 4 - y2) / 60, 1) });
+    if (d > 1 && d < 8 * r) {
+      const edge = clamp(0, (y2 + 6) / 60, 1) * clamp(0, (h + 4 - y2) / 60, 1);
+      ghosts.push({ x: x2, y: y2, edge, fade: Math.max(0, 1 - d / (6 * r)) * edge });
+    }
   }
-  return { r, groups, ghosts, link: groups.slice(1).map((g) => connect(all, [groups[0], g], r)).join(" "), unit: curve(corners(0, 0, 21.5), true), hex: curve(corners(0, 0, r * 0.94), true) };
+  const linkOf = /* @__PURE__ */ new Map(), links = [];
+  const named = (pa, pb) => [0, 0.25, 0.5, 0.75, 1].some((t) => {
+    const [x2, y2] = mid(pa, pb, t);
+    return groups.some((g) => Math.abs(g.x - x2) < 48 && Math.abs(g.y - y2) < 12);
+  });
+  const combOf = (di) => new Set(groups[di].cells.flatMap((c) => cornersOf.get(c.key) || []));
+  for (let di = 1; di < groups.length; di++) {
+    const idx = links.length;
+    const from = nests[0], to = nests[di], lx = to.x - from.x, ly = to.y - from.y, llen = Math.max(1, Math.hypot(lx, ly));
+    const way = walk(graph, combOf(0), combOf(di), (v2, u) => {
+      const nv = graph.get(v2), nu = graph.get(u), ax = nu.p[0] - from.x, ay = nu.p[1] - from.y;
+      const off = Math.abs(lx * ay - ly * ax) / llen;
+      let c = 1 + off * 0.03;
+      if (named(nv.p, nu.p)) c += 30;
+      if (linkOf.has(ekey(v2, u))) c += 3;
+      for (const dev of nu.devices) if (dev !== 0 && dev !== di) {
+        c += 5;
+        break;
+      }
+      if (nu.p[0] < 6 || nu.p[0] > w - 6 || nu.p[1] < 2 || nu.p[1] > h - 2) c += 20;
+      return c;
+    });
+    for (let k2 = 1; k2 < way.length; k2++) {
+      const ek = ekey(way[k2 - 1], way[k2]);
+      if (!linkOf.has(ek)) linkOf.set(ek, idx);
+    }
+    links.push(makePath(way.map((k2) => graph.get(k2).p), /* @__PURE__ */ new Set([idx])));
+  }
+  const routes = /* @__PURE__ */ new Map();
+  function route(fromKey, toKey) {
+    if (!fromKey || !toKey || fromKey === toKey) return null;
+    const rk = fromKey + "\0" + toKey;
+    if (routes.has(rk)) return routes.get(rk);
+    const a = cornersOf.get(fromKey), b2 = cornersOf.get(toKey);
+    if (!a?.length || !b2?.length) return null;
+    const bSet = new Set(b2), touching = a.some((k2) => bSet.has(k2));
+    const aSet = new Set(a);
+    const startSet = touching ? new Set(a.filter((k2) => !bSet.has(k2))) : aSet;
+    const endSet = touching ? new Set(b2.filter((k2) => !aSet.has(k2))) : bSet;
+    const way = walk(graph, startSet.size ? startSet : aSet, endSet.size ? endSet : bSet, (v2, u) => {
+      if (linkOf.has(ekey(v2, u))) return 0.25;
+      return graph.get(v2).devices.size && graph.get(u).devices.size ? 1 : 7;
+    });
+    const usedLinks = /* @__PURE__ */ new Set();
+    for (let k2 = 1; k2 < way.length; k2++) {
+      const li = linkOf.get(ekey(way[k2 - 1], way[k2]));
+      if (li != null) usedLinks.add(li);
+    }
+    const path = makePath(way.map((k2) => graph.get(k2).p), usedLinks);
+    routes.set(rk, path);
+    return path;
+  }
+  return {
+    width: w,
+    height: h,
+    r,
+    groups,
+    ghosts,
+    nests,
+    cells: cellMap,
+    links,
+    route,
+    link: links.map((l3) => l3.d).filter(Boolean).join(" "),
+    unit: curve(corners(0, 0, 21.5), true),
+    hex: curve(corners(0, 0, r * 0.94), true)
+  };
+}
+
+// motion.js
+var clamp2 = (a, n, b2) => Math.max(a, Math.min(n, b2));
+var RING_SPAN = 1500;
+var FINISH_SPAN = 1600;
+var KICK_SPAN = 420;
+var NOTE_SPAN = 2200;
+var SPEECH_SPAN = 3e3;
+var NOTE_COOLDOWN = 6e3;
+function makeDrop(path, to, start, span, caption, ask) {
+  return {
+    path,
+    to,
+    start,
+    span,
+    caption,
+    ask,
+    at(now) {
+      const t = clamp2(0, (now - start) / span, 1);
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      return eased * path.length;
+    }
+  };
+}
+function createMotion({ onCaptions } = {}) {
+  let now = 0, still = false, seq = 0;
+  let drops = [], rings = [], captions = [];
+  const heat = /* @__PURE__ */ new Map(), kicks = /* @__PURE__ */ new Map(), finished = /* @__PURE__ */ new Map(), levels2 = /* @__PURE__ */ new Map(), shown = /* @__PURE__ */ new Map(), captionEnds = /* @__PURE__ */ new Map(), noted = /* @__PURE__ */ new Map();
+  function emitCaptions() {
+    onCaptions?.(captions);
+  }
+  function addCaption(cell, text, note2) {
+    if (!text) return;
+    const id = cell + "@" + Math.round(now) + "#" + ++seq;
+    const kept = captions.filter((c) => c.cell !== cell);
+    if (kept.length > 1) kept.shift();
+    const duration2 = note2 ? NOTE_SPAN : SPEECH_SPAN;
+    captions = [...kept, { id, cell, text, note: note2, start: now, duration: duration2 }];
+    const active = new Set(captions.map((c) => c.id));
+    for (const k2 of captionEnds.keys()) if (!active.has(k2)) captionEnds.delete(k2);
+    captionEnds.set(id, now + duration2);
+    emitCaptions();
+  }
+  function touch(cell) {
+    if (cell) kicks.set(cell, now);
+  }
+  function arrive(arrived) {
+    if (!arrived.length) return;
+    const doneSet = new Set(arrived);
+    drops = drops.filter((d) => !doneSet.has(d));
+    for (const drop of arrived) {
+      touch(drop.to);
+      rings.push({ cell: drop.to, start: now });
+      if (drop.caption) addCaption(drop.to, drop.caption, false);
+    }
+  }
+  function show(event, layout2) {
+    if (!event || !layout2) return;
+    touch(event.from);
+    if (event.kind === "say") {
+      const added = [];
+      const targets = event.to || [];
+      for (let i = 0; i < targets.length; i++) {
+        const to = targets[i];
+        if (!layout2.cells.has(to) || !layout2.cells.has(event.from)) continue;
+        const path = layout2.route(event.from, to);
+        if (!path || path.length <= 0) continue;
+        const drop = makeDrop(path, to, now, Math.min(1500, 420 + path.length * 4.2), i === 0 ? event.headline || null : null, !!event.ask);
+        drops.push(drop);
+        added.push(drop);
+      }
+      if (still && added.length) arrive(added);
+    } else if (event.kind === "done") {
+      finished.set(event.from, now);
+      rings.push({ cell: event.from, start: now });
+    } else if (event.kind === "step" || event.kind === "claim") {
+      addCaption(event.from, event.headline, true);
+    } else if (event.kind === "need" || event.kind === "back" || event.kind === "trouble") {
+      addCaption(event.from, event.headline, false);
+    }
+  }
+  function note(cell, text) {
+    if (!text || captions.length || drops.length || now - (noted.get(cell) ?? -1e9) < NOTE_COOLDOWN) return;
+    noted.set(cell, now);
+    addCaption(cell, text, true);
+  }
+  function tick(time, filled, picked) {
+    const span = Math.max(0, Math.min(64, time - now));
+    now = time;
+    for (const [key, value] of filled) {
+      const from = levels2.get(key);
+      levels2.set(key, from == null || still ? value : from + (value - from) * (1 - Math.exp(-span / 320)));
+      const target = picked == null || picked.has(key) ? 1 : 0.32;
+      const was = shown.get(key) ?? target;
+      shown.set(key, still ? target : was + (target - was) * (1 - Math.exp(-span / 110)));
+    }
+    for (const drop of drops) {
+      for (const link of drop.path.links) heat.set(link, Math.min(1, (heat.get(link) ?? 0) + span / 400));
+    }
+    for (const [k2, v2] of heat) {
+      const nv = v2 * Math.exp(-span / 1100);
+      if (nv < 5e-3) heat.delete(k2);
+      else heat.set(k2, nv);
+    }
+    const arrived = drops.filter((d) => now - d.start >= d.span);
+    if (arrived.length) arrive(arrived);
+    rings = rings.filter((r) => now - r.start <= RING_SPAN);
+    let expired = false;
+    for (const [id, end] of captionEnds) if (end < now) {
+      captionEnds.delete(id);
+      expired = true;
+    }
+    if (expired) {
+      captions = captions.filter((c) => captionEnds.has(c.id));
+      emitCaptions();
+    }
+  }
+  function clear() {
+    drops = [];
+    rings = [];
+    captionEnds.clear();
+    if (captions.length) {
+      captions = [];
+      emitCaptions();
+    }
+  }
+  function moving() {
+    if (drops.length || rings.length || captionEnds.size) return true;
+    for (const v2 of heat.values()) if (v2 > 0.02) return true;
+    for (const t of kicks.values()) if (now - t < KICK_SPAN) return true;
+    for (const t of finished.values()) if (now - t < FINISH_SPAN) return true;
+    return false;
+  }
+  return {
+    get now() {
+      return now;
+    },
+    set now(v2) {
+      now = v2;
+    },
+    get still() {
+      return still;
+    },
+    set still(v2) {
+      still = !!v2;
+    },
+    get drops() {
+      return drops;
+    },
+    get rings() {
+      return rings;
+    },
+    get heat() {
+      return heat;
+    },
+    get captions() {
+      return captions;
+    },
+    level: (cell) => levels2.get(cell) ?? 0,
+    shown: (cell) => shown.get(cell) ?? 1,
+    kick: (cell) => Math.sin(Math.PI * clamp2(0, (now - (kicks.get(cell) ?? -1e9)) / KICK_SPAN, 1)),
+    finish: (cell) => Math.sin(Math.PI * Math.sqrt(clamp2(0, (now - (finished.get(cell) ?? -1e9)) / FINISH_SPAN, 1))),
+    moving,
+    touch,
+    show,
+    note,
+    tick,
+    clear
+  };
+}
+
+// hive-map.jsx
+var { useEffect: useEffect2, useLayoutEffect, useMemo: useMemo2, useRef: useRef3, useState: useState4 } = React5;
+var clamp3 = (a, n, b2) => Math.max(a, Math.min(n, b2));
+var rgba = ([r, g, b2], a) => `rgba(${r},${g},${b2},${clamp3(0, a, 1).toFixed(4)})`;
+function tintFor(dark) {
+  return dark ? {
+    dark: true,
+    honey: [240, 181, 72],
+    accent: [158, 184, 255],
+    ink: [194, 199, 211],
+    ghost: [190, 205, 255],
+    cell: "rgba(62,70,94,0.96)",
+    plate: "rgba(255,255,255,0.055)",
+    rim: "rgba(255,255,255,0.13)",
+    shadow: "rgba(0,0,0,0.36)",
+    solid: "#2e3340"
+  } : {
+    dark: false,
+    honey: [217, 147, 26],
+    accent: [73, 104, 187],
+    ink: [81, 89, 106],
+    ghost: [66, 90, 160],
+    cell: "rgba(255,255,255,0.97)",
+    plate: "rgba(255,255,255,0.52)",
+    rim: "rgba(80,100,160,0.18)",
+    shadow: "rgba(50,70,144,0.16)",
+    solid: "#f9faff"
+  };
+}
+function sizeCanvas(canvas, w, h) {
+  if (!canvas) return null;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const cw = Math.max(1, Math.round(w * dpr)), ch = Math.max(1, Math.round(h * dpr));
+  if (canvas.width !== cw || canvas.height !== ch) {
+    canvas.width = cw;
+    canvas.height = ch;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return ctx;
+}
+function strokePolyline(ctx, pts) {
+  if (!pts || pts.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.stroke();
+}
+function paintGround(canvas, model, tint) {
+  const ctx = sizeCanvas(canvas, model.width, model.height);
+  if (!ctx) return;
+  const r = model.r;
+  for (const nest of model.nests) {
+    const grad = ctx.createRadialGradient(nest.x, nest.y, 0, nest.x, nest.y, nest.reach);
+    grad.addColorStop(0, rgba(tint.honey, tint.dark ? 0.13 : 0.17));
+    grad.addColorStop(0.55, rgba(tint.honey, tint.dark ? 0.05 : 0.07));
+    grad.addColorStop(1, rgba(tint.honey, 0));
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(nest.x, nest.y, nest.reach, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.lineWidth = 0.9;
+  for (const g of model.ghosts) {
+    const alpha = (tint.dark ? 0.085 : 0.11) * g.fade;
+    if (alpha <= 0.01) continue;
+    traceHex(ctx, g.x, g.y, r - 3);
+    ctx.strokeStyle = rgba(tint.ghost, alpha);
+    ctx.stroke();
+  }
+  if (model.links.length) {
+    ctx.lineWidth = 2;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = rgba(tint.ghost, tint.dark ? 0.22 : 0.24);
+    for (const link of model.links) strokePolyline(ctx, link.points);
+  }
+  for (const pos of model.cells.values()) {
+    traceHex(ctx, pos.x, pos.y, r + 2.5, 0.2);
+    ctx.fillStyle = tint.plate;
+    ctx.fill();
+    ctx.save();
+    ctx.shadowColor = tint.shadow;
+    ctx.shadowBlur = 9;
+    ctx.shadowOffsetY = 3;
+    traceHex(ctx, pos.x, pos.y, r - 3);
+    ctx.fillStyle = tint.cell;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+function paintUnder(canvas, model, tint, motion, devices, pickedKey, mates, hoverKey) {
+  const ctx = sizeCanvas(canvas, model.width, model.height);
+  if (!ctx) return;
+  const r = model.r, now = motion.now;
+  if (motion.rings.length && !motion.still) {
+    ctx.lineWidth = 1;
+    for (const g of model.ghosts) {
+      let glow = 0;
+      for (const ring of motion.rings) {
+        const from = model.cells.get(ring.cell);
+        if (!from) continue;
+        const age = (now - ring.start) / RING_SPAN;
+        if (age < 0 || age > 1) continue;
+        const off = (Math.hypot(g.x - from.x, g.y - from.y) - age * r * 6) / r;
+        glow += Math.exp(-off * off) * (1 - age) * 0.55 * g.edge;
+      }
+      if (glow < 0.02) continue;
+      traceHex(ctx, g.x, g.y, r - 3);
+      ctx.fillStyle = rgba(tint.honey, Math.min(1, glow * 0.22));
+      ctx.fill();
+      ctx.strokeStyle = rgba(tint.honey, Math.min(0.7, glow * 0.8));
+      ctx.stroke();
+    }
+  }
+  ctx.lineWidth = 2.2;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const [index, heat] of motion.heat) {
+    if (heat > 0.02 && model.links[index]) {
+      ctx.strokeStyle = rgba(tint.honey, heat * 0.55);
+      strokePolyline(ctx, model.links[index].points);
+    }
+  }
+  if (pickedKey && model.cells.has(pickedKey) && mates.size) {
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = rgba(tint.honey, 0.5);
+    const shift = motion.still ? 0 : now / 60 % 9;
+    for (const mate of mates) {
+      if (!model.cells.has(mate)) continue;
+      const way = model.route(pickedKey, mate);
+      if (!way || way.length <= 0) continue;
+      for (let at2 = shift; at2 < way.length; at2 += 9) strokePolyline(ctx, way.part(at2, Math.min(at2 + 2, way.length)));
+    }
+  }
+  for (let d = 0; d < model.groups.length; d++) {
+    const group = model.groups[d], dev = devices[d];
+    if (!dev) continue;
+    for (let i = 0; i < group.cells.length; i++) {
+      const pos = group.cells[i], c = dev.cells[i];
+      if (!c) continue;
+      const clear = motion.shown(c.key), mine = pickedKey === c.key, hovered = hoverKey === c.key;
+      const outer = r - 3 + motion.kick(c.key) * 2.6 + (mine ? 1.5 : hovered ? 1.2 : 0);
+      ctx.save();
+      ctx.globalAlpha = clear;
+      traceHex(ctx, pos.x, pos.y, outer);
+      ctx.fillStyle = tint.cell;
+      ctx.fill();
+      const level = motion.level(c.key), full = motion.finish(c.key);
+      if (level > 0.01 || full > 0) {
+        ctx.save();
+        ctx.clip();
+        if (level > 0.01) {
+          const top = pos.y + outer - level * outer * 2;
+          ctx.beginPath();
+          ctx.moveTo(pos.x - outer, pos.y + outer);
+          for (let x2 = -outer; x2 <= outer + 4; x2 += 4) {
+            const wave = motion.still ? 0 : Math.sin(x2 / 8 + now / 520 + pos.x) * 1.5;
+            ctx.lineTo(pos.x + Math.min(outer, x2), top + wave);
+          }
+          ctx.lineTo(pos.x + outer, pos.y + outer);
+          ctx.closePath();
+          ctx.fillStyle = rgba(tint.honey, 0.28);
+          ctx.fill();
+        }
+        if (full > 0) {
+          traceHex(ctx, pos.x, pos.y, outer);
+          ctx.fillStyle = rgba(tint.honey, 0.75 * full);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+      traceHex(ctx, pos.x, pos.y, outer);
+      ctx.lineWidth = mine ? 2 : 0.9;
+      ctx.lineCap = "round";
+      ctx.strokeStyle = mine ? rgba(tint.accent, 1) : tint.rim;
+      ctx.stroke();
+      if (c.busy && !c.waiting) {
+        const perim = outer * 5.739, from = motion.still ? 0 : now / 26 % perim;
+        traceHex(ctx, pos.x, pos.y, outer);
+        ctx.setLineDash([perim * 0.2, perim * 0.8]);
+        ctx.lineDashOffset = -from;
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = rgba(tint.honey, 0.95);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+    }
+  }
+}
+function paintOver(canvas, model, tint, motion, devices) {
+  const ctx = sizeCanvas(canvas, model.width, model.height);
+  if (!ctx) return;
+  const r = model.r, now = motion.now;
+  for (let d = 0; d < model.groups.length; d++) {
+    const group = model.groups[d], dev = devices[d];
+    if (!dev) continue;
+    for (let i = 0; i < group.cells.length; i++) {
+      const pos = group.cells[i], c = dev.cells[i];
+      if (!c) continue;
+      const clear = motion.shown(c.key);
+      if (c.asked && !c.waiting) {
+        for (let k2 = 0; k2 < 3; k2++) {
+          const beat = ((now / 1400 - k2 * 0.16) % 1 + 1) % 1;
+          const up = beat < 0.4 && !motion.still ? Math.sin(beat / 0.4 * Math.PI) : 0;
+          ctx.beginPath();
+          ctx.arc(pos.x - 6 + k2 * 6, pos.y + r * 0.52 - up * 2, 1.8, 0, Math.PI * 2);
+          ctx.fillStyle = rgba(tint.ink, clear * (0.5 + 0.5 * up));
+          ctx.fill();
+        }
+      }
+      if (c.waiting) {
+        const cx = pos.x + r * 0.63, cy = pos.y - r * 0.53, beat = motion.still ? 1 : now % 1800 / 1800;
+        if (!motion.still) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, 6 + beat * 7, 0, Math.PI * 2);
+          ctx.fillStyle = rgba(tint.accent, clear * (1 - beat) * 0.35);
+          ctx.fill();
+        }
+        ctx.beginPath();
+        ctx.arc(cx, cy, 6.8, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(tint.accent, clear);
+        ctx.fill();
+        ctx.save();
+        ctx.globalAlpha = clear;
+        ctx.fillStyle = tint.solid;
+        ctx.font = "700 10px -apple-system,BlinkMacSystemFont,sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("?", cx, cy + 0.5);
+        ctx.restore();
+      }
+    }
+  }
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const drop of motion.drops) {
+    const dist = drop.at(now), head = drop.path.pointAt(dist);
+    for (let i = 0; i < 9; i++) {
+      const to = Math.max(0, dist - i * 4.6);
+      if (to <= 0) break;
+      const seg = drop.path.part(Math.max(0, to - 4), to);
+      if (seg.length < 2) continue;
+      ctx.lineWidth = 3.4 - i * 0.2;
+      ctx.strokeStyle = rgba(tint.honey, 0.85 * Math.pow(1 - i / 9, 1.5));
+      strokePolyline(ctx, seg);
+    }
+    const glow = ctx.createRadialGradient(head[0], head[1], 1, head[0], head[1], 10.5);
+    glow.addColorStop(0, rgba(tint.honey, 0.6));
+    glow.addColorStop(0.48, rgba(tint.honey, 0.24));
+    glow.addColorStop(1, rgba(tint.honey, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(head[0], head[1], 10.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(head[0], head[1], 3.6, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = rgba(tint.honey, 1);
+    ctx.stroke();
+  }
+}
+function Captions({ captions, model }) {
+  if (!captions.length) return null;
+  const r = model.r, w = model.width, h = model.height, width = 168;
+  const positions2 = [...model.cells.values()];
+  return /* @__PURE__ */ React5.createElement("div", { className: "go-captions", "aria-hidden": "true" }, captions.map((c) => {
+    const at2 = model.cells.get(c.cell);
+    if (!at2) return null;
+    const crowded = (side) => positions2.some((other) => {
+      const dx = Math.abs(other.x - at2.x), dy = (other.y - at2.y) * side;
+      return dx < width / 2 + r * 0.6 && dy > r * 0.5 && dy < r * 3;
+    });
+    const below = at2.y < r * 2.6 || crowded(-1) && !crowded(1);
+    const left = clamp3(4, at2.x - width / 2, Math.max(4, w - width - 4));
+    const align = clamp3(0, (at2.x - left) / width, 1);
+    const justify = align < 0.33 ? "flex-start" : align > 0.67 ? "flex-end" : "center";
+    const style = below ? { left, width, top: at2.y + r + 5, justifyContent: justify } : { left, width, bottom: h - at2.y + r + 3, justifyContent: justify };
+    return /* @__PURE__ */ React5.createElement("div", { key: c.id, className: "go-capslot", style }, /* @__PURE__ */ React5.createElement("span", { className: "go-caption" + (c.note ? " note" : ""), style: { "--cap-ms": c.duration + "ms" } }, c.text));
+  }));
+}
+var useBox = () => {
+  const ref = useRef3(null), [box, set] = useState4({ width: 345, height: 630 });
+  useLayoutEffect(() => {
+    const ro = new ResizeObserver(([entry]) => set(entry.contentRect));
+    ro.observe(ref.current);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, box];
+};
+var fillFor = (c) => c.task ? clamp3(0, ((c.task.step || 0) + 0.35) / (Math.max(1, c.task.steps?.length || 1) + 0.35), 1) : 0;
+function HiveCanvas({ devices, rooms, pick, setPick, enter, head, theme, A: A3, I: I3 }) {
+  const [ref, { width: w, height: h }] = useBox();
+  const groundRef = useRef3(null), underRef = useRef3(null), overRef = useRef3(null);
+  const [captions, setCaptions] = useState4([]);
+  const [sysDark, setSysDark] = useState4(() => typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches);
+  const motionRef = useRef3(null);
+  if (!motionRef.current) motionRef.current = createMotion({ onCaptions: setCaptions });
+  const motion = motionRef.current;
+  useEffect2(() => {
+    if (typeof matchMedia !== "function") return;
+    const mqDark = matchMedia("(prefers-color-scheme: dark)");
+    const mqMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    const onDark = () => setSysDark(mqDark.matches);
+    const onMotion = () => {
+      motion.still = mqMotion.matches;
+      wakeRef.current?.();
+    };
+    motion.still = mqMotion.matches;
+    mqDark.addEventListener?.("change", onDark);
+    mqMotion.addEventListener?.("change", onMotion);
+    return () => {
+      mqDark.removeEventListener?.("change", onDark);
+      mqMotion.removeEventListener?.("change", onMotion);
+    };
+  }, []);
+  const dark = theme === "dark" || theme !== "light" && sysDark;
+  const tint = useMemo2(() => tintFor(dark), [dark]);
+  const geometryKey = devices.map((d) => d.cells.map((c) => c.key).join(",")).join("|");
+  const model = useMemo2(() => layout(w, h, devices), [w, h, geometryKey]);
+  const events = useMemo2(() => mapEvents(rooms, devices), [rooms, devices]);
+  const selected = pick && pick.i != null ? devices[pick.d]?.cells[pick.i] : null;
+  const pickedKey = selected?.key || null;
+  const mates = useMemo2(() => pickedKey ? matesOf(rooms, devices, pickedKey) : /* @__PURE__ */ new Set(), [rooms, devices, pickedKey]);
+  const related = selected?.room ? rooms.find((r) => r.id === selected.room) : null;
+  const stateRef = useRef3({});
+  stateRef.current = { model, tint, devices, pickedKey, mates };
+  const hoverRef = useRef3(null), rafRef = useRef3(0), lastFrameRef = useRef3(0), settledRef = useRef3(900);
+  const seenRef = useRef3(null), prevHeadRef = useRef3(head), prevDoingRef = useRef3(/* @__PURE__ */ new Map()), prevPickRef = useRef3(null);
+  const paintFrame = () => {
+    const s = stateRef.current;
+    paintUnder(underRef.current, s.model, s.tint, motion, s.devices, s.pickedKey, s.mates, hoverRef.current);
+    paintOver(overRef.current, s.model, s.tint, motion, s.devices);
+  };
+  const wake = () => {
+    settledRef.current = motion.now + 900;
+    if (rafRef.current) return;
+    lastFrameRef.current = performance.now();
+    const loop = (ts) => {
+      const dt2 = Math.max(0, Math.min(64, ts - lastFrameRef.current));
+      lastFrameRef.current = ts;
+      const s = stateRef.current;
+      const allCells = s.devices.flatMap((d) => d.cells);
+      const filled = new Map(allCells.map((c) => [c.key, fillFor(c)]));
+      const pickedSet = s.pickedKey ? /* @__PURE__ */ new Set([s.pickedKey, ...s.mates]) : null;
+      motion.tick(motion.now + dt2, filled, pickedSet);
+      paintFrame();
+      const works = !motion.still && allCells.some((c) => c.busy || c.waiting || c.asked);
+      if (works || s.pickedKey || motion.moving() || motion.now < settledRef.current) {
+        rafRef.current = requestAnimationFrame(loop);
+      } else {
+        rafRef.current = 0;
+      }
+    };
+    rafRef.current = requestAnimationFrame(loop);
+  };
+  const wakeRef = useRef3(wake);
+  wakeRef.current = wake;
+  useEffect2(() => () => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = 0;
+  }, []);
+  useLayoutEffect(() => {
+    paintGround(groundRef.current, model, tint);
+    const allCells = devices.flatMap((d) => d.cells);
+    const filled = new Map(allCells.map((c) => [c.key, fillFor(c)]));
+    const pickedSet = pickedKey ? /* @__PURE__ */ new Set([pickedKey, ...mates]) : null;
+    motion.tick(motion.now, filled, pickedSet);
+    paintFrame();
+  }, [model, tint]);
+  useEffect2(() => {
+    if (seenRef.current === null) {
+      seenRef.current = new Set(events.map((e) => e.id));
+      for (const c of devices.flatMap((d) => d.cells)) if (c.doing) prevDoingRef.current.set(c.key, c.doing);
+      prevHeadRef.current = head;
+      wake();
+      return;
+    }
+    const seen = seenRef.current;
+    const fresh = events.filter((e) => !seen.has(e.id));
+    const back = head > 0 && (prevHeadRef.current === 0 || head < prevHeadRef.current) || events.length < seen.size;
+    if (back) motion.clear();
+    else if (fresh.length > 0 && fresh.length <= 6) {
+      for (const e of fresh) motion.show(e, model);
+    }
+    if (!back) {
+      const nextDoing = /* @__PURE__ */ new Map();
+      for (const c of devices.flatMap((d) => d.cells)) {
+        if (c.doing) {
+          nextDoing.set(c.key, c.doing);
+          if (prevDoingRef.current.get(c.key) !== c.doing) motion.note(c.key, c.doing);
+        }
+      }
+      prevDoingRef.current = nextDoing;
+    }
+    if (back || fresh.length > 0) seenRef.current = new Set(events.map((e) => e.id));
+    prevHeadRef.current = head;
+    if (pickedKey && pickedKey !== prevPickRef.current) motion.touch(pickedKey);
+    prevPickRef.current = pickedKey;
+    wake();
+  }, [events, devices, head, pickedKey, model]);
+  const close = () => setPick(null);
+  return /* @__PURE__ */ React5.createElement("div", { ref, className: "go-map", onClick: close }, /* @__PURE__ */ React5.createElement("canvas", { ref: groundRef, className: "go-layer", "aria-hidden": "true" }), /* @__PURE__ */ React5.createElement("canvas", { ref: underRef, className: "go-layer", "aria-hidden": "true" }), model.groups.map(({ cells, x: x2, y: y2 }, d) => {
+    const dev = devices[d], n = dev.cells.filter((c) => c.busy).length, wait = dev.cells.some((c) => c.waiting);
+    return /* @__PURE__ */ React5.createElement(React5.Fragment, { key: d }, cells.map(({ x: x3, y: y3 }, i) => {
+      const c = dev.cells[i], r = model.r, hot = c.busy, task = c.task, is = pick && pick.d === d && pick.i === i;
+      const dim = pickedKey && !is && !mates.has(c.key);
+      const title = name(c.agent) + " \xB7 " + dev.label + (c.room ? " \xB7 " + rooms.find((item) => item.id === c.room)?.title : "") + (task ? " \xB7 " + task.title : "");
+      return /* @__PURE__ */ React5.createElement(
+        "button",
+        {
+          key: c.key,
+          className: "go-cell" + (hot ? " hot" : "") + (is ? " picked" : "") + (c.asked && !c.waiting ? " asked" : ""),
+          "aria-label": title,
+          title,
+          onMouseEnter: () => {
+            hoverRef.current = c.key;
+            wake();
+          },
+          onMouseLeave: () => {
+            if (hoverRef.current === c.key) {
+              hoverRef.current = null;
+              wake();
+            }
+          },
+          onClick: (e) => {
+            e.stopPropagation();
+            motion.touch(c.key);
+            wake();
+            if (is && related) enter(related.id);
+            else setPick(is ? null : { d, i });
+          },
+          style: { left: x3, top: y3, width: 2 * r, height: 2 * r, opacity: dim ? 0.32 : 1 }
+        },
+        /* @__PURE__ */ React5.createElement(A3, { id: c.agent, size: r * 0.92, plain: true })
+      );
+    }), /* @__PURE__ */ React5.createElement("button", { className: "go-device", style: { left: x2, top: y2 }, onClick: (e) => {
+      e.stopPropagation();
+      setPick({ d });
+    } }, /* @__PURE__ */ React5.createElement(I3, { k: "device", size: 14 }), dev.label, n > 0 && /* @__PURE__ */ React5.createElement("strong", null, n, " \u5728\u5FD9"), wait && /* @__PURE__ */ React5.createElement("i", { className: "dot" })));
+  }), /* @__PURE__ */ React5.createElement("canvas", { ref: overRef, className: "go-layer go-over", "aria-hidden": "true" }), /* @__PURE__ */ React5.createElement(Captions, { captions, model }));
 }
 
 // panel.jsx
-var { useEffect: useEffect2, useLayoutEffect, useMemo: useMemo2, useRef: useRef3, useState: useState4 } = React5;
+var { useEffect: useEffect3, useLayoutEffect: useLayoutEffect2, useMemo: useMemo3, useRef: useRef4, useState: useState5 } = React6;
 var paths = {
   hive: "M9 9 12 7l3 2v4l-3 2-3-2zM12 15v2H6m6 0h6M12 7V5M6 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0m16 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0M14 4a2 2 0 1 1-4 0 2 2 0 1 1 4 0M9 10 6 8m0-1a2 2 0 1 1-4 0 2 2 0 1 1 4 0m9 3 3-2m4-1a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
   chat: "M3 4h14v11H7l-4 4zM17 9h5v12l-4-4h-7v-2",
@@ -3074,33 +3961,24 @@ var paths = {
   refresh: "M20 8V3m0 5h-5m5 0a9 9 0 1 0 0 9"
 };
 function I2({ k: k2, size = 17 }) {
-  return /* @__PURE__ */ React5.createElement("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: k2 === "dots" ? 3 : 1.75, strokeLinejoin: "round", strokeLinecap: "round", "aria-hidden": "true" }, /* @__PURE__ */ React5.createElement("path", { d: paths[k2] }));
+  return /* @__PURE__ */ React6.createElement("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: k2 === "dots" ? 3 : 1.75, strokeLinejoin: "round", strokeLinecap: "round", "aria-hidden": "true" }, /* @__PURE__ */ React6.createElement("path", { d: paths[k2] }));
 }
 function Btn({ k: k2, title, size, ...rest }) {
-  return /* @__PURE__ */ React5.createElement("button", { "aria-label": title, title, ...rest }, /* @__PURE__ */ React5.createElement(I2, { k: k2, size }));
+  return /* @__PURE__ */ React6.createElement("button", { "aria-label": title, title, ...rest }, /* @__PURE__ */ React6.createElement(I2, { k: k2, size }));
 }
 function A2({ id, size = 19, plain = false }) {
   const [abbr, tone] = { dsh: ["D", "#2458c6"], codex: ["C", "#157466"], claude: ["Cl", "#ae532e"], agy: ["A", "#6949ba"], pi: ["\u03C0", "#1c6283"], workbuddy: ["W", "#9b5618"] }[aid(id)] || [];
-  return /* @__PURE__ */ React5.createElement("span", { "aria-hidden": "true", className: "go-av" + (plain ? " bare" : ""), style: { width: size, height: size, background: tone, color: abbr ? "white" : void 0, fontSize: size * 0.55, fontWeight: 700 } }, abbr || /* @__PURE__ */ React5.createElement(I2, { k: "user", size: size * 0.86 }));
+  return /* @__PURE__ */ React6.createElement("span", { "aria-hidden": "true", className: "go-av" + (plain ? " bare" : ""), style: { width: size, height: size, background: tone, color: abbr ? "white" : void 0, fontSize: size * 0.55, fontWeight: 700 } }, abbr || /* @__PURE__ */ React6.createElement(I2, { k: "user", size: size * 0.86 }));
 }
-var useBox = () => {
-  const ref = useRef3(null), [box, set] = useState4({ width: 345, height: 630 });
-  useLayoutEffect(() => {
-    const ro = new ResizeObserver(([entry]) => set(entry.contentRect));
-    ro.observe(ref.current);
-    return () => ro.disconnect();
-  }, []);
-  return [ref, box];
-};
 function Meter({ tasks }) {
   if (!tasks.length) return null;
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-meter" }, tasks.map((t) => /* @__PURE__ */ React5.createElement("span", { key: t.id, "data-kind": t.state }, /* @__PURE__ */ React5.createElement("i", { style: { width: (t.state === "done" || t.state === "need" ? 100 : t.state === "doing" ? Math.max(10, 100 * (t.step || 0) / (t.steps?.length || 1)) : 0) + "%" } }))));
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-meter" }, tasks.map((t) => /* @__PURE__ */ React6.createElement("span", { key: t.id, "data-kind": t.state }, /* @__PURE__ */ React6.createElement("i", { style: { width: (t.state === "done" || t.state === "need" ? 100 : t.state === "doing" ? Math.max(10, 100 * (t.step || 0) / (t.steps?.length || 1)) : 0) + "%" } }))));
 }
 function StepList({ t }) {
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-steps" }, t.steps?.map((s, i) => /* @__PURE__ */ React5.createElement("span", { key: i, className: i < t.step ? "past" : i === (t.step || 0) && t.state === "doing" ? "active" : "" }, s)));
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-steps" }, t.steps?.map((s, i) => /* @__PURE__ */ React6.createElement("span", { key: i, className: i < t.step ? "past" : i === (t.step || 0) && t.state === "doing" ? "active" : "" }, s)));
 }
 function Events({ rows, enter, now }) {
-  return rows.map((e) => /* @__PURE__ */ React5.createElement("button", { className: "go-event", key: e.room + e.id, onClick: () => enter(e.room), title: e.message }, /* @__PURE__ */ React5.createElement(A2, { id: e.by }), !!e.to?.length && e.to[0] !== "you" && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement(I2, { k: "right", size: 12 }), /* @__PURE__ */ React5.createElement(A2, { id: e.to[0] })), /* @__PURE__ */ React5.createElement("span", { className: "cut grow" }, e.roomTitle && /* @__PURE__ */ React5.createElement("b", null, e.roomTitle, " \xB7 "), e.message), /* @__PURE__ */ React5.createElement("small", null, ago(e.time, now))));
+  return rows.map((e) => /* @__PURE__ */ React6.createElement("button", { className: "go-event", key: e.room + e.id, onClick: () => enter(e.room), title: e.message }, /* @__PURE__ */ React6.createElement(A2, { id: e.by }), !!e.to?.length && e.to[0] !== "you" && /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement(I2, { k: "right", size: 12 }), /* @__PURE__ */ React6.createElement(A2, { id: e.to[0] })), /* @__PURE__ */ React6.createElement("span", { className: "cut grow" }, e.roomTitle && /* @__PURE__ */ React6.createElement("b", null, e.roomTitle, " \xB7 "), e.message), /* @__PURE__ */ React6.createElement("small", null, ago(e.time, now))));
 }
 function Timeline({ events, now, head, setHead }) {
   const counts = Array(44).fill(0);
@@ -3108,8 +3986,8 @@ function Timeline({ events, now, head, setHead }) {
     const i = Math.min(43, Math.floor(44 * (1 - (now - e.time) / 36e5)));
     if (i >= 0) counts[i]++;
   }
-  const active = useRef3(false);
-  useEffect2(() => {
+  const active = useRef4(false);
+  useEffect3(() => {
     if (!head) return;
     const tick = setInterval(() => {
       if (!active.current) setHead((t) => !t || t + 1e4 >= now ? 0 : t + 1e4);
@@ -3121,7 +3999,7 @@ function Timeline({ events, now, head, setHead }) {
     const p = Math.max(0, Math.min(1, (e.clientX - box.x) / box.width));
     setHead(p > 0.985 ? 0 : now - (1 - p) * 36e5);
   }
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-timeline glass" }, /* @__PURE__ */ React5.createElement("div", { className: "row" }, /* @__PURE__ */ React5.createElement("b", null, "\u6700\u8FD1 1 \u5C0F\u65F6"), /* @__PURE__ */ React5.createElement("span", { className: "grow" }), head ? /* @__PURE__ */ React5.createElement("button", { className: "chip on", onClick: () => setHead(0) }, ago(head, now), " \xB7 \u56DE\u5230\u73B0\u5728") : /* @__PURE__ */ React5.createElement("small", null, counts.reduce((a, b2) => a + b2, 0), " \u6761\u52A8\u6001")), /* @__PURE__ */ React5.createElement(
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-timeline glass" }, /* @__PURE__ */ React6.createElement("div", { className: "row" }, /* @__PURE__ */ React6.createElement("b", null, "\u6700\u8FD1 1 \u5C0F\u65F6"), /* @__PURE__ */ React6.createElement("span", { className: "grow" }), head ? /* @__PURE__ */ React6.createElement("button", { className: "chip on", onClick: () => setHead(0) }, ago(head, now), " \xB7 \u56DE\u5230\u73B0\u5728") : /* @__PURE__ */ React6.createElement("small", null, counts.reduce((a, b2) => a + b2, 0), " \u6761\u52A8\u6001")), /* @__PURE__ */ React6.createElement(
     "div",
     {
       className: "go-bars",
@@ -3146,79 +4024,49 @@ function Timeline({ events, now, head, setHead }) {
         if (e.key === "ArrowRight" || e.key === "End") setHead(e.key === "End" || head + 6e4 >= now ? 0 : head + 6e4);
       }
     },
-    counts.map((v2, i) => /* @__PURE__ */ React5.createElement("i", { key: i, style: { height: v2 ? Math.min(26, 5 + v2 * 5) : 3, background: v2 ? "var(--gold)" : "var(--track)", opacity: head && i / 44 > 1 - (now - head) / 36e5 ? 0.22 : i === 43 ? 1 : 0.59 } })),
-    head > 0 && /* @__PURE__ */ React5.createElement("em", { style: { left: (1 - (now - head) / 36e5) * 100 + "%" } })
+    counts.map((v2, i) => /* @__PURE__ */ React6.createElement("i", { key: i, style: { height: v2 ? Math.min(26, 5 + v2 * 5) : 3, background: v2 ? "var(--gold)" : "var(--track)", opacity: head && i / 44 > 1 - (now - head) / 36e5 ? 0.22 : i === 43 ? 1 : 0.59 } })),
+    head > 0 && /* @__PURE__ */ React6.createElement("em", { style: { left: (1 - (now - head) / 36e5) * 100 + "%" } })
   ));
 }
-function Honey({ devices, rows, allEvents, rooms, enter, now, head, setHead, newGroup, pick, setPick }) {
-  const [ref, { width: w, height: h }] = useBox();
-  const geometryKey = devices.map((d) => d.cells.length).join(",");
-  const model = useMemo2(() => layout(w, h, devices), [w, h, geometryKey]);
-  const selected = pick ? devices[pick.d]?.cells[pick.i] : null;
+function Honey({ devices, rows, allEvents, rooms, enter, now, head, setHead, newGroup, pick, setPick, theme }) {
+  const selected = pick && pick.i != null ? devices[pick.d]?.cells[pick.i] : null;
   const device = pick && devices[pick.d];
   const related = selected?.room ? rooms.find((r) => r.id === selected.room) : null;
   const target = selected?.catalogId || selected?.agent;
   const close = () => setPick(null);
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-center" }, /* @__PURE__ */ React5.createElement("div", { ref, className: "go-map", onClick: close }, /* @__PURE__ */ React5.createElement("svg", { width: "100%", height: "100%", className: "go-net", "aria-hidden": "true" }, model.ghosts.map((g, i) => /* @__PURE__ */ React5.createElement("path", { key: i, d: model.hex, transform: "translate(" + g.x + " " + g.y + ")", opacity: g.fade, fill: "none", stroke: "var(--net)", strokeWidth: ".85" })), model.link && /* @__PURE__ */ React5.createElement("path", { d: model.link, stroke: "var(--blue)", opacity: ".23", strokeWidth: "2.2", fill: "none" }), model.link && head > 0 && /* @__PURE__ */ React5.createElement("path", { d: model.link, stroke: "var(--gold)", strokeWidth: "2.25", fill: "none", strokeDasharray: "3 10", strokeLinecap: "round", className: "pulse" })), model.groups.map(({ cells, x: x2, y: y2 }, d) => {
-    const dev = devices[d], n = dev.cells.filter((c) => c.busy).length;
-    return /* @__PURE__ */ React5.createElement(React5.Fragment, { key: d }, cells.map(({ x: x3, y: y3 }, i) => {
-      const c = dev.cells[i], r = model.r, hot = c.busy, task = c.task, is = pick && pick.d === d && pick.i === i, progress = task?.step / (task?.steps?.length || 1) || 0;
-      const title = name(c.agent) + " \xB7 " + dev.label + (c.room ? " \xB7 " + rooms.find((item) => item.id === c.room)?.title : "") + (task ? " \xB7 " + task.title : "");
-      return /* @__PURE__ */ React5.createElement(
-        "button",
-        {
-          key: i,
-          className: "go-cell" + (hot ? " hot" : "") + (is ? " picked" : ""),
-          "aria-label": title,
-          title,
-          onClick: (e) => {
-            e.stopPropagation();
-            if (is && related) enter(related.id);
-            else setPick(is ? null : { d, i });
-          },
-          style: { left: x3, top: y3, width: 2 * r, height: 2 * r, opacity: selected && !is ? 0.51 : 1 }
-        },
-        /* @__PURE__ */ React5.createElement("svg", { className: "go-net", viewBox: "-23 -23 46 46" }, /* @__PURE__ */ React5.createElement("path", { d: model.unit, fill: "var(--cell)", stroke: is ? "var(--blue)" : "var(--rim)", strokeWidth: is ? 2 : 1 }), task && /* @__PURE__ */ React5.createElement("path", { d: model.unit, fill: "var(--gold)", opacity: ".25", style: { clipPath: "inset(" + (90 - progress * 80) + "% 0 0)" } }), hot && /* @__PURE__ */ React5.createElement("path", { className: "go-spin", d: model.unit, fill: "none", stroke: "var(--gold)", strokeWidth: "1.8", pathLength: 100, strokeDasharray: "24 76" })),
-        /* @__PURE__ */ React5.createElement(A2, { id: c.agent, size: r * 0.96, plain: true }),
-        c.waiting && /* @__PURE__ */ React5.createElement("sup", null, "?")
-      );
-    }), /* @__PURE__ */ React5.createElement("button", { className: "go-device", style: { left: x2, top: y2 }, onClick: (e) => {
-      e.stopPropagation();
-      setPick({ d });
-    } }, /* @__PURE__ */ React5.createElement(I2, { k: "device", size: 14 }), dev.label, n > 0 && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("strong", null, n, " \u5728\u5FD9"), /* @__PURE__ */ React5.createElement("i", { className: "dot" }))));
-  })), allEvents.length > 0 && /* @__PURE__ */ React5.createElement(Timeline, { ...{ events: allEvents, now, head, setHead } }), device && /* @__PURE__ */ React5.createElement("div", { className: "go-float glass" }, /* @__PURE__ */ React5.createElement("div", { className: "row" }, selected ? /* @__PURE__ */ React5.createElement(A2, { id: target, size: 36 }) : /* @__PURE__ */ React5.createElement(I2, { k: "device", size: 24 }), /* @__PURE__ */ React5.createElement("div", { className: "grow" }, /* @__PURE__ */ React5.createElement("b", null, selected ? name(target) : device.label), /* @__PURE__ */ React5.createElement("small", { className: "line" }, selected ? device.label + " \xB7 " + (selected.waiting ? "\u7B49\u4F60\u51B3\u5B9A" : selected.busy ? "\u5728\u5FD9" : "\u7A7A\u95F2") : device.cells.filter((c) => c.agent !== "you").length + " \u4E2A Agent")), related ? /* @__PURE__ */ React5.createElement("button", { className: "chip on", onClick: () => enter(related.id) }, "\u8FDB\u5165\u5BF9\u8BDD ", /* @__PURE__ */ React5.createElement(I2, { k: "right", size: 12 })) : target !== "you" && /* @__PURE__ */ React5.createElement("button", { className: "chip", onClick: () => newGroup(target) }, "\u62C9\u4E00\u4E2A\u7FA4"), /* @__PURE__ */ React5.createElement(Btn, { k: "cross", title: "\u5173\u95ED\u8BE6\u60C5", onClick: close })), selected?.task && /* @__PURE__ */ React5.createElement("div", { className: "go-inset" }, /* @__PURE__ */ React5.createElement("b", null, selected.task.title), /* @__PURE__ */ React5.createElement(StepList, { t: selected.task })), selected?.doing && /* @__PURE__ */ React5.createElement("p", null, selected.doing), !selected && /* @__PURE__ */ React5.createElement("div", { className: "row wrap" }, device.cells.map((c, i) => /* @__PURE__ */ React5.createElement("button", { key: i, className: "chip", onClick: () => setPick({ d: pick.d, i }) }, /* @__PURE__ */ React5.createElement(A2, { id: c.agent }), name(c.agent)))), /* @__PURE__ */ React5.createElement(Events, { rows: rows.filter((e) => !selected || (!related || e.room === related.id) && (e.by === selected.id || e.to?.includes(selected.id))).slice(0, 3), ...{ enter, now } })));
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-center" }, /* @__PURE__ */ React6.createElement(HiveCanvas, { ...{ devices, rooms, pick, setPick, enter, head, theme, A: A2, I: I2 } }), allEvents.length > 0 && /* @__PURE__ */ React6.createElement(Timeline, { ...{ events: allEvents, now, head, setHead } }), device && /* @__PURE__ */ React6.createElement("div", { className: "go-float glass" }, /* @__PURE__ */ React6.createElement("div", { className: "row" }, selected ? /* @__PURE__ */ React6.createElement(A2, { id: target, size: 36 }) : /* @__PURE__ */ React6.createElement(I2, { k: "device", size: 24 }), /* @__PURE__ */ React6.createElement("div", { className: "grow" }, /* @__PURE__ */ React6.createElement("b", null, selected ? name(target) : device.label), /* @__PURE__ */ React6.createElement("small", { className: "line" }, selected ? device.label + " \xB7 " + (selected.waiting ? "\u7B49\u4F60\u51B3\u5B9A" : selected.busy ? "\u5728\u5FD9" : "\u7A7A\u95F2") : device.cells.filter((c) => c.agent !== "you").length + " \u4E2A Agent")), related ? /* @__PURE__ */ React6.createElement("button", { className: "chip on", onClick: () => enter(related.id) }, "\u8FDB\u5165\u5BF9\u8BDD ", /* @__PURE__ */ React6.createElement(I2, { k: "right", size: 12 })) : target !== "you" && /* @__PURE__ */ React6.createElement("button", { className: "chip", onClick: () => newGroup(target) }, "\u62C9\u4E00\u4E2A\u7FA4"), /* @__PURE__ */ React6.createElement(Btn, { k: "cross", title: "\u5173\u95ED\u8BE6\u60C5", onClick: close })), selected?.task && /* @__PURE__ */ React6.createElement("div", { className: "go-inset" }, /* @__PURE__ */ React6.createElement("b", null, selected.task.title), /* @__PURE__ */ React6.createElement(StepList, { t: selected.task })), selected?.doing && /* @__PURE__ */ React6.createElement("p", null, selected.doing), !selected && /* @__PURE__ */ React6.createElement("div", { className: "row wrap" }, device.cells.map((c, i) => /* @__PURE__ */ React6.createElement("button", { key: i, className: "chip", onClick: () => setPick({ d: pick.d, i }) }, /* @__PURE__ */ React6.createElement(A2, { id: c.agent }), name(c.agent)))), /* @__PURE__ */ React6.createElement(Events, { rows: rows.filter((e) => !selected || (!related || e.room === related.id) && (e.by === selected.id || e.to?.includes(selected.id))).slice(0, 3), ...{ enter, now } })));
 }
-function Overview({ rooms, catalog, enter, newGroup, now, act, waiting }) {
-  const [head, setHead] = useState4(0), [pick, setPick] = useState4(null);
+function Overview({ rooms, catalog, enter, newGroup, now, act, waiting, theme }) {
+  const [head, setHead] = useState5(0), [pick, setPick] = useState5(null);
   const at2 = rewind(rooms, head), rows = activity(at2), devices = scene(at2, catalog);
   const cells = devices.flatMap((d) => d.cells).filter((c) => c.agent !== "you");
   const count = cells.filter((c) => c.busy).length;
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-overview" }, /* @__PURE__ */ React5.createElement("section", { className: "go-groups" }, /* @__PURE__ */ React5.createElement("div", { className: "go-heading" }, /* @__PURE__ */ React5.createElement("h2", null, "\u8702\u5DE2"), /* @__PURE__ */ React5.createElement("small", null, devices.length, " \u53F0\u8BBE\u5907 \xB7 ", cells.length, " \u4E2A Agent", count ? " \xB7 " + count + " \u4E2A\u5728\u5FD9" : "")), /* @__PURE__ */ React5.createElement("div", { className: "row go-label" }, /* @__PURE__ */ React5.createElement("b", { className: "grow" }, "\u7FA4"), /* @__PURE__ */ React5.createElement("small", null, at2.length || "")), /* @__PURE__ */ React5.createElement("div", { className: "scroll" }, at2.map((r) => {
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-overview" }, /* @__PURE__ */ React6.createElement("section", { className: "go-groups" }, /* @__PURE__ */ React6.createElement("div", { className: "go-heading" }, /* @__PURE__ */ React6.createElement("h2", null, "\u8702\u5DE2"), /* @__PURE__ */ React6.createElement("small", null, devices.length, " \u53F0\u8BBE\u5907 \xB7 ", cells.length, " \u4E2A Agent", count ? " \xB7 " + count + " \u4E2A\u5728\u5FD9" : "")), /* @__PURE__ */ React6.createElement("div", { className: "row go-label" }, /* @__PURE__ */ React6.createElement("b", { className: "grow" }, "\u7FA4"), /* @__PURE__ */ React6.createElement("small", null, at2.length || "")), /* @__PURE__ */ React6.createElement("div", { className: "scroll" }, at2.map((r) => {
     const need = r.tasks.find((t) => t.state === "need"), last = visibleEvents(r).findLast((e) => e.kind !== "note" && !e.direct);
-    return /* @__PURE__ */ React5.createElement("button", { key: r.id, className: "glass go-group", onClick: () => enter(r.id) }, /* @__PURE__ */ React5.createElement("div", { className: "row" }, /* @__PURE__ */ React5.createElement("b", { className: "grow cut" }, r.title), /* @__PURE__ */ React5.createElement("small", null, ago(r.updated, now))), /* @__PURE__ */ React5.createElement(Meter, { tasks: r.tasks }), r.members.map((m2) => /* @__PURE__ */ React5.createElement("div", { key: m2.id, className: "row go-seat" }, /* @__PURE__ */ React5.createElement(A2, { id: m2.agent, size: 17 }), name(m2.agent), /* @__PURE__ */ React5.createElement("span", { className: "cut" }, m2.offline ? "\u79BB\u7EBF" : m2.asks.length || m2.waiting ? "\u7B49\u4F60\u51B3\u5B9A" : r.paused ? "\u6682\u505C" : holding(r, m2.id)?.title || (m2.busy ? "\u5728\u5FD9" : "\u7A7A\u95F2")))), /* @__PURE__ */ React5.createElement("div", { className: "go-last cut" }, pending(r) ? /* @__PURE__ */ React5.createElement("b", { className: "blue" }, "\u7B49\u4F60\uFF1A", need?.title || "\u6709\u8BF7\u6C42\u5F85\u5904\u7406") : last ? /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("b", null, name(last.by)), "\xA0 ", last.message) : r.failed ? "\u6709\u6210\u5458\u672A\u63D0\u4EA4" : r.done ? "\u5DF2\u590D\u6838" : r.empty ? "\u7B49\u5F85\u9996\u6761\u4EFB\u52A1" : "\u51C6\u5907\u4E2D"));
-  }), !at2.length && /* @__PURE__ */ React5.createElement("div", { className: "go-empty" }, head ? "\u8FD9\u4E2A\u65F6\u95F4\u8FD8\u6CA1\u6709\u7FA4" : "\u8FD8\u6CA1\u6709\u7FA4"), /* @__PURE__ */ React5.createElement("button", { className: "go-add", onClick: () => newGroup() }, /* @__PURE__ */ React5.createElement(I2, { k: "plus", size: 20 }), "\u62C9\u4E00\u4E2A\u7FA4"))), /* @__PURE__ */ React5.createElement(Honey, { ...{ devices, rooms: at2, pick, setPick, rows, enter, now, head, setHead, newGroup, allEvents: activity(rooms) } }), /* @__PURE__ */ React5.createElement("section", { className: "go-news" }, /* @__PURE__ */ React5.createElement("div", { className: "go-label" }, /* @__PURE__ */ React5.createElement("b", null, "\u52A8\u6001")), /* @__PURE__ */ React5.createElement("div", { className: "scroll" }, !head && at2.filter(pending).map((r) => /* @__PURE__ */ React5.createElement("section", { key: r.id }, /* @__PURE__ */ React5.createElement("button", { className: "go-ref full cut", onClick: () => enter(r.id) }, r.title, " \u203A"), /* @__PURE__ */ React5.createElement(Pending, { r, busy: waiting, send: (op, b2) => act(op, { room: r.id, ...b2 }) }))), at2.flatMap((r) => r.members.filter((m2) => m2.busy || m2.waiting).map((m2) => /* @__PURE__ */ React5.createElement("button", { key: r.id + "-" + m2.id, className: "go-live full", onClick: () => {
+    return /* @__PURE__ */ React6.createElement("button", { key: r.id, className: "glass go-group", onClick: () => enter(r.id) }, /* @__PURE__ */ React6.createElement("div", { className: "row" }, /* @__PURE__ */ React6.createElement("b", { className: "grow cut" }, r.title), /* @__PURE__ */ React6.createElement("small", null, ago(r.updated, now))), /* @__PURE__ */ React6.createElement(Meter, { tasks: r.tasks }), r.members.map((m2) => /* @__PURE__ */ React6.createElement("div", { key: m2.id, className: "row go-seat" }, /* @__PURE__ */ React6.createElement(A2, { id: m2.agent, size: 17 }), name(m2.agent), /* @__PURE__ */ React6.createElement("span", { className: "cut" }, m2.offline ? "\u79BB\u7EBF" : m2.asks.length || m2.waiting ? "\u7B49\u4F60\u51B3\u5B9A" : r.paused ? "\u6682\u505C" : holding(r, m2.id)?.title || (m2.busy ? "\u5728\u5FD9" : "\u7A7A\u95F2")))), /* @__PURE__ */ React6.createElement("div", { className: "go-last cut" }, pending(r) ? /* @__PURE__ */ React6.createElement("b", { className: "blue" }, "\u7B49\u4F60\uFF1A", need?.title || "\u6709\u8BF7\u6C42\u5F85\u5904\u7406") : last ? /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("b", null, name(last.by)), "\xA0 ", last.message) : r.failed ? "\u6709\u6210\u5458\u672A\u63D0\u4EA4" : r.done ? "\u5DF2\u590D\u6838" : r.empty ? "\u7B49\u5F85\u9996\u6761\u4EFB\u52A1" : "\u51C6\u5907\u4E2D"));
+  }), !at2.length && /* @__PURE__ */ React6.createElement("div", { className: "go-empty" }, head ? "\u8FD9\u4E2A\u65F6\u95F4\u8FD8\u6CA1\u6709\u7FA4" : "\u8FD8\u6CA1\u6709\u7FA4"), /* @__PURE__ */ React6.createElement("button", { className: "go-add", onClick: () => newGroup() }, /* @__PURE__ */ React6.createElement(I2, { k: "plus", size: 20 }), "\u62C9\u4E00\u4E2A\u7FA4"))), /* @__PURE__ */ React6.createElement(Honey, { ...{ devices, rooms: at2, pick, setPick, rows, enter, now, head, setHead, newGroup, theme, allEvents: activity(rooms) } }), /* @__PURE__ */ React6.createElement("section", { className: "go-news" }, /* @__PURE__ */ React6.createElement("div", { className: "go-label" }, /* @__PURE__ */ React6.createElement("b", null, "\u52A8\u6001")), /* @__PURE__ */ React6.createElement("div", { className: "scroll" }, !head && at2.filter(pending).map((r) => /* @__PURE__ */ React6.createElement("section", { key: r.id }, /* @__PURE__ */ React6.createElement("button", { className: "go-ref full cut", onClick: () => enter(r.id) }, r.title, " \u203A"), /* @__PURE__ */ React6.createElement(Pending, { r, busy: waiting, send: (op, b2) => act(op, { room: r.id, ...b2 }) }))), at2.flatMap((r) => r.members.filter((m2) => m2.busy || m2.waiting).map((m2) => /* @__PURE__ */ React6.createElement("button", { key: r.id + "-" + m2.id, className: "go-live full", onClick: () => {
     const match = (c) => c.room === r.id && c.id === m2.id;
     const d = devices.findIndex((device) => device.cells.some(match));
     if (d < 0) enter(r.id);
     else setPick({ d, i: devices[d].cells.findIndex(match) });
-  } }, /* @__PURE__ */ React5.createElement("span", { className: "row" }, /* @__PURE__ */ React5.createElement(A2, { id: m2.agent }), /* @__PURE__ */ React5.createElement("b", null, name(m2.agent)), /* @__PURE__ */ React5.createElement("small", { className: "cut" }, r.title)), /* @__PURE__ */ React5.createElement("small", { className: "line cut" }, m2.waiting ? "\u7B49\u4F60\u51B3\u5B9A" : m2.doing || holding(r, m2.id)?.title || "\u5DE5\u4F5C\u4E2D")))), /* @__PURE__ */ React5.createElement(Events, { ...{ rows, enter, now } }), !rows.length && /* @__PURE__ */ React5.createElement("small", null, "\u8FD8\u6CA1\u6709\u52A8\u6001"))));
+  } }, /* @__PURE__ */ React6.createElement("span", { className: "row" }, /* @__PURE__ */ React6.createElement(A2, { id: m2.agent }), /* @__PURE__ */ React6.createElement("b", null, name(m2.agent)), /* @__PURE__ */ React6.createElement("small", { className: "cut" }, r.title)), /* @__PURE__ */ React6.createElement("small", { className: "line cut" }, m2.waiting ? "\u7B49\u4F60\u51B3\u5B9A" : m2.doing || holding(r, m2.id)?.title || "\u5DE5\u4F5C\u4E2D")))), /* @__PURE__ */ React6.createElement(Events, { ...{ rows, enter, now } }), !rows.length && /* @__PURE__ */ React6.createElement("small", null, "\u8FD8\u6CA1\u6709\u52A8\u6001"))));
 }
 function Answer({ q: q2, options = [], free = true, send, busy: busy2 }) {
-  const [v2, set] = useState4("");
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-inset" }, /* @__PURE__ */ React5.createElement("div", { className: "pre" }, q2), /* @__PURE__ */ React5.createElement("div", { className: "row wrap" }, options.map((o) => /* @__PURE__ */ React5.createElement("button", { className: "chip", key: o.id ?? o, disabled: busy2, onClick: () => send(o.id != null ? { option: o.id } : { text: o }) }, o.kind === "allow-once" ? "\u5141\u8BB8\u8FD9\u4E00\u6B21" : o.kind === "reject" ? "\u62D2\u7EDD" : o.label || o))), free && /* @__PURE__ */ React5.createElement("div", { className: "row" }, /* @__PURE__ */ React5.createElement("input", { className: "grow", value: v2, placeholder: "\u8F93\u5165\u56DE\u590D", onChange: (e) => set(e.target.value) }), /* @__PURE__ */ React5.createElement("button", { className: "chip on", disabled: busy2 || !v2.trim(), onClick: () => send({ text: v2 }) }, "\u56DE\u590D")));
+  const [v2, set] = useState5("");
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-inset" }, /* @__PURE__ */ React6.createElement("div", { className: "pre" }, q2), /* @__PURE__ */ React6.createElement("div", { className: "row wrap" }, options.map((o) => /* @__PURE__ */ React6.createElement("button", { className: "chip", key: o.id ?? o, disabled: busy2, onClick: () => send(o.id != null ? { option: o.id } : { text: o }) }, o.kind === "allow-once" ? "\u5141\u8BB8\u8FD9\u4E00\u6B21" : o.kind === "reject" ? "\u62D2\u7EDD" : o.label || o))), free && /* @__PURE__ */ React6.createElement("div", { className: "row" }, /* @__PURE__ */ React6.createElement("input", { className: "grow", value: v2, placeholder: "\u8F93\u5165\u56DE\u590D", onChange: (e) => set(e.target.value) }), /* @__PURE__ */ React6.createElement("button", { className: "chip on", disabled: busy2 || !v2.trim(), onClick: () => send({ text: v2 }) }, "\u56DE\u590D")));
 }
 function Pending({ r, send, busy: busy2 }) {
   const questions = r.tasks.filter((t) => t.state === "need");
   const asks = r.members.flatMap((m2) => m2.asks.map((a) => ({ m: m2, a })));
   if (!questions.length && !asks.length) return null;
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-pending glass scroll" }, /* @__PURE__ */ React5.createElement("b", { className: "blue" }, "\u7B49\u4F60\u51B3\u5B9A \xB7 ", asks.length + questions.length), asks.map(({ m: m2, a }) => /* @__PURE__ */ React5.createElement(Answer, { key: m2.id + a.id, q: [name(m2.agent), a.title, a.text].filter(Boolean).join("\n"), options: a.options, free: a.free, busy: !!busy2, send: (body) => send("ask", { ...body, member: m2.id, ask: a.id }) })), questions.map((t) => /* @__PURE__ */ React5.createElement(Answer, { key: t.id, q: name(t.who) + " \xB7 " + t.question, options: t.options, busy: !!busy2, send: (body) => send("answer", { ...body, task: t.id }) })));
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-pending glass scroll" }, /* @__PURE__ */ React6.createElement("b", { className: "blue" }, "\u7B49\u4F60\u51B3\u5B9A \xB7 ", asks.length + questions.length), asks.map(({ m: m2, a }) => /* @__PURE__ */ React6.createElement(Answer, { key: m2.id + a.id, q: [name(m2.agent), a.title, a.text].filter(Boolean).join("\n"), options: a.options, free: a.free, busy: !!busy2, send: (body) => send("ask", { ...body, member: m2.id, ask: a.id }) })), questions.map((t) => /* @__PURE__ */ React6.createElement(Answer, { key: t.id, q: name(t.who) + " \xB7 " + t.question, options: t.options, busy: !!busy2, send: (body) => send("answer", { ...body, task: t.id }) })));
 }
 function TaskBoard({ r, send, busy: busy2, openTask, setTask, setTarget, onAdd, collapsed, toggle, details, now }) {
   const done = r.tasks.filter((t) => t.state === "done").length;
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-board glass scroll" }, /* @__PURE__ */ React5.createElement("button", { className: "row full", "aria-expanded": !collapsed, onClick: toggle }, /* @__PURE__ */ React5.createElement("b", { className: "grow" }, "\u770B\u677F"), /* @__PURE__ */ React5.createElement("small", null, r.each ? "\u72EC\u7ACB\u4F5C\u7B54" : "\u4EFB\u52A1", " ", done, "/", r.tasks.length, r.failed ? " \xB7 " + r.failed + " \u672A\u63D0\u4EA4" : ""), /* @__PURE__ */ React5.createElement(I2, { k: collapsed ? "up" : "down", size: 14 })), /* @__PURE__ */ React5.createElement(Meter, { tasks: r.tasks }), (collapsed ? r.reviews.filter((x2) => x2.round === r.round).slice(-1) : r.reviews.filter((x2) => x2.round === r.round).reverse()).map((x2) => /* @__PURE__ */ React5.createElement(ReviewLine, { key: x2.id, ...{ r, x: x2, details } })), collapsed && r.tasks.filter((t) => ["need", "doing"].includes(t.state)).slice(0, 1).map((t) => /* @__PURE__ */ React5.createElement("button", { className: "go-ref full cut", key: t.id, onClick: () => details(t.who, t.id) }, name(t.who), " \xB7 ", t.state === "need" ? "\u7B49\u4F60\u51B3\u5B9A" : "\u8FDB\u884C\u4E2D", " \xB7 ", t.title)), blockers(r, now).map((note, i) => /* @__PURE__ */ React5.createElement("small", { className: "line", key: i }, note)), !collapsed && /* @__PURE__ */ React5.createElement(React5.Fragment, null, r.tasks.map((t) => {
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-board glass scroll" }, /* @__PURE__ */ React6.createElement("button", { className: "row full", "aria-expanded": !collapsed, onClick: toggle }, /* @__PURE__ */ React6.createElement("b", { className: "grow" }, "\u770B\u677F"), /* @__PURE__ */ React6.createElement("small", null, r.each ? "\u72EC\u7ACB\u4F5C\u7B54" : "\u4EFB\u52A1", " ", done, "/", r.tasks.length, r.failed ? " \xB7 " + r.failed + " \u672A\u63D0\u4EA4" : ""), /* @__PURE__ */ React6.createElement(I2, { k: collapsed ? "up" : "down", size: 14 })), /* @__PURE__ */ React6.createElement(Meter, { tasks: r.tasks }), (collapsed ? r.reviews.filter((x2) => x2.round === r.round).slice(-1) : r.reviews.filter((x2) => x2.round === r.round).reverse()).map((x2) => /* @__PURE__ */ React6.createElement(ReviewLine, { key: x2.id, ...{ r, x: x2, details } })), collapsed && r.tasks.filter((t) => ["need", "doing"].includes(t.state)).slice(0, 1).map((t) => /* @__PURE__ */ React6.createElement("button", { className: "go-ref full cut", key: t.id, onClick: () => details(t.who, t.id) }, name(t.who), " \xB7 ", t.state === "need" ? "\u7B49\u4F60\u51B3\u5B9A" : "\u8FDB\u884C\u4E2D", " \xB7 ", t.title)), blockers(r, now).map((note, i) => /* @__PURE__ */ React6.createElement("small", { className: "line", key: i }, note)), !collapsed && /* @__PURE__ */ React6.createElement(React6.Fragment, null, r.tasks.map((t) => {
     const finished = t.state === "done", who = r.members.find((m2) => m2.id === t.who);
-    return /* @__PURE__ */ React5.createElement("div", { key: t.id, "data-task": t.id, className: "go-task" }, /* @__PURE__ */ React5.createElement("button", { className: "row full", "aria-expanded": t.id === openTask, title: t.title, onClick: () => setTask(openTask === t.id ? null : t.id) }, /* @__PURE__ */ React5.createElement("span", { className: "go-status " + t.state }, t.state === "failed" ? "!" : finished ? /* @__PURE__ */ React5.createElement(I2, { k: "check", size: 11 }) : t.state === "need" ? "?" : ""), /* @__PURE__ */ React5.createElement("span", { className: "grow cut " + (finished ? "strike" : "") }, r.each ? name(who?.agent || t.who) || t.title : t.title), /* @__PURE__ */ React5.createElement("small", { className: "cut" }, t.state === "failed" ? "\u672A\u63D0\u4EA4" : finished ? ago(t.time || r.updated) : t.state === "need" ? "\u7B49\u4F60\u51B3\u5B9A" : t.step ? t.step + "/" + t.steps.length : who?.doing || (!t.who ? "\u6CA1\u4EBA\u8BA4\u9886" : "")), t.who && /* @__PURE__ */ React5.createElement(A2, { id: who?.agent || t.who })), (openTask === t.id || t.state === "need") && /* @__PURE__ */ React5.createElement("div", { className: "go-taskbody" }, /* @__PURE__ */ React5.createElement("div", { className: "row wrap" }, t.who && /* @__PURE__ */ React5.createElement("button", { className: "chip on", onClick: () => details(t.who, t.id) }, "\u5904\u7406\u8BE6\u60C5"), t.since && /* @__PURE__ */ React5.createElement("small", null, duration(t.since, t.state === "doing" ? now : t.time))), !!t.steps?.length && /* @__PURE__ */ React5.createElement(StepList, { t }), !!(t.result || t.details) && /* @__PURE__ */ React5.createElement(Markdown, { text: t.result || t.details }), !!t.files?.length && /* @__PURE__ */ React5.createElement("div", { className: "pre small" }, t.files.map((path) => /* @__PURE__ */ React5.createElement("button", { className: "chip", key: path, disabled: !!busy2, onClick: () => send("file", { task: t.id, path }) }, "\u67E5\u770B ", path))), !finished && t.state !== "failed" && /* @__PURE__ */ React5.createElement(Assign, { ...{ r, t, send, busy: busy2 } }), t.who && /* @__PURE__ */ React5.createElement("button", { className: "chip on", onClick: () => setTarget(t.who) }, "\u8865\u4E00\u53E5\u7ED9 ", name(t.who)), !t.who && !t.details && /* @__PURE__ */ React5.createElement("small", null, "\u7B49\u5F85\u6210\u5458\u8BA4\u9886")));
-  }), !r.tasks.length && /* @__PURE__ */ React5.createElement("small", { className: "line" }, "\u7B49\u5F85\u6210\u5458\u6DFB\u52A0\u4EFB\u52A1"), !r.each && /* @__PURE__ */ React5.createElement("button", { className: "row go-addtask", onClick: onAdd }, /* @__PURE__ */ React5.createElement(I2, { k: "plus" }), "\u52A0\u4E00\u4EF6\u4E8B")));
+    return /* @__PURE__ */ React6.createElement("div", { key: t.id, "data-task": t.id, className: "go-task" }, /* @__PURE__ */ React6.createElement("button", { className: "row full", "aria-expanded": t.id === openTask, title: t.title, onClick: () => setTask(openTask === t.id ? null : t.id) }, /* @__PURE__ */ React6.createElement("span", { className: "go-status " + t.state }, t.state === "failed" ? "!" : finished ? /* @__PURE__ */ React6.createElement(I2, { k: "check", size: 11 }) : t.state === "need" ? "?" : ""), /* @__PURE__ */ React6.createElement("span", { className: "grow cut " + (finished ? "strike" : "") }, r.each ? name(who?.agent || t.who) || t.title : t.title), /* @__PURE__ */ React6.createElement("small", { className: "cut" }, t.state === "failed" ? "\u672A\u63D0\u4EA4" : finished ? ago(t.time || r.updated) : t.state === "need" ? "\u7B49\u4F60\u51B3\u5B9A" : t.step ? t.step + "/" + t.steps.length : who?.doing || (!t.who ? "\u6CA1\u4EBA\u8BA4\u9886" : "")), t.who && /* @__PURE__ */ React6.createElement(A2, { id: who?.agent || t.who })), (openTask === t.id || t.state === "need") && /* @__PURE__ */ React6.createElement("div", { className: "go-taskbody" }, /* @__PURE__ */ React6.createElement("div", { className: "row wrap" }, t.who && /* @__PURE__ */ React6.createElement("button", { className: "chip on", onClick: () => details(t.who, t.id) }, "\u5904\u7406\u8BE6\u60C5"), t.since && /* @__PURE__ */ React6.createElement("small", null, duration(t.since, t.state === "doing" ? now : t.time))), !!t.steps?.length && /* @__PURE__ */ React6.createElement(StepList, { t }), !!(t.result || t.details) && /* @__PURE__ */ React6.createElement(Markdown, { text: t.result || t.details }), !!t.files?.length && /* @__PURE__ */ React6.createElement("div", { className: "pre small" }, t.files.map((path) => /* @__PURE__ */ React6.createElement("button", { className: "chip", key: path, disabled: !!busy2, onClick: () => send("file", { task: t.id, path }) }, "\u67E5\u770B ", path))), !finished && t.state !== "failed" && /* @__PURE__ */ React6.createElement(Assign, { ...{ r, t, send, busy: busy2 } }), t.who && /* @__PURE__ */ React6.createElement("button", { className: "chip on", onClick: () => setTarget(t.who) }, "\u8865\u4E00\u53E5\u7ED9 ", name(t.who)), !t.who && !t.details && /* @__PURE__ */ React6.createElement("small", null, "\u7B49\u5F85\u6210\u5458\u8BA4\u9886")));
+  }), !r.tasks.length && /* @__PURE__ */ React6.createElement("small", { className: "line" }, "\u7B49\u5F85\u6210\u5458\u6DFB\u52A0\u4EFB\u52A1"), !r.each && /* @__PURE__ */ React6.createElement("button", { className: "row go-addtask", onClick: onAdd }, /* @__PURE__ */ React6.createElement(I2, { k: "plus" }), "\u52A0\u4E00\u4EF6\u4E8B")));
 }
 function repliesAfter(events, question) {
   const replies = [];
@@ -3231,8 +4079,8 @@ function repliesAfter(events, question) {
 function Speech({ e, r, now, pick, send, catalog, showDialog, details, force }) {
   const body = r.each && e.submission || e.message;
   const long = !e.summary && body.length > 600;
-  const [expanded, expand] = useState4(false);
-  useEffect2(() => {
+  const [expanded, expand] = useState5(false);
+  useEffect3(() => {
     if (force) expand(true);
   }, [force]);
   const member = r.members.find((m2) => m2.id === e.by);
@@ -3240,20 +4088,20 @@ function Speech({ e, r, now, pick, send, catalog, showDialog, details, force }) 
   const to = [].concat(e.to || []).filter((v2) => v2 !== "you"), mine = e.by === "you";
   const replies = mine && e.kind === "say" && !to.length && r.members.length > 1 ? repliesAfter(r.events, e) : [];
   const answer = r.each && e.submission;
-  if (e.kind === "note" && !answer) return /* @__PURE__ */ React5.createElement("div", { className: "go-note" }, /* @__PURE__ */ React5.createElement("button", { disabled: !e.task && !r.reviews.some((x2) => x2.id === e.id), onClick: () => e.task ? pick(e.task, true) : details(e.by, null, e.id) }, /* @__PURE__ */ React5.createElement(A2, { id: e.by, size: 17 }), name(e.by), " ", e.message, stamp && /* @__PURE__ */ React5.createElement("small", null, " \xB7 ", stamp), e.state === "done" && /* @__PURE__ */ React5.createElement("span", null, " \xB7 ", ago(e.time, now))), e.submission && /* @__PURE__ */ React5.createElement("details", { className: "go-receipt" }, /* @__PURE__ */ React5.createElement("summary", null, "\u67E5\u770B\u63D0\u4EA4\u5185\u5BB9"), /* @__PURE__ */ React5.createElement(Markdown, { text: e.submission })), !!e.files?.length && /* @__PURE__ */ React5.createElement("div", { className: "row wrap" }, e.files.slice(0, 3).map((f2, i) => /* @__PURE__ */ React5.createElement("button", { className: "chip", key: i, title: f2, onClick: () => pick(e.task) }, /* @__PURE__ */ React5.createElement(I2, { k: "file", size: 13 }), f2.split("/").pop())), e.files.length > 3 && /* @__PURE__ */ React5.createElement("button", { className: "chip", onClick: () => pick(e.task) }, "+", e.files.length - 3)));
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-speech" + (mine ? " mine" : "") + (e.summary ? " synthesis" : "") }, answer && /* @__PURE__ */ React5.createElement("button", { className: "go-original", onClick: () => pick(e.task, true) }, "\u7B2C ", e.round, " \u8F6E \xB7 \u72EC\u7ACB\u63D0\u4EA4 \u203A"), e.start && r.each && /* @__PURE__ */ React5.createElement("small", null, "\u7B2C ", e.round, " \u8F6E \xB7 \u72EC\u7ACB\u4F5C\u7B54"), !mine && /* @__PURE__ */ React5.createElement("div", { className: "row" }, e.summary && /* @__PURE__ */ React5.createElement("b", { className: "blue" }, e.recap ? "\u6240\u9009\u56DE\u590D\u6C47\u603B" : r.each ? "\u7B2C " + e.round + " \u8F6E\u6C47\u603B" : "\u4EFB\u52A1\u6C47\u603B"), /* @__PURE__ */ React5.createElement("button", { className: "row go-speaker", title: "\u67E5\u770B\u6210\u5458\u4F1A\u8BDD", onClick: () => details(e.by, e.task, r.reviews.find((x2) => x2.event === e.id)?.id) }, /* @__PURE__ */ React5.createElement(A2, { id: e.by, size: 19 }), /* @__PURE__ */ React5.createElement("b", null, name(e.by))), stamp && /* @__PURE__ */ React5.createElement("small", { className: "go-modelstamp cut", title: stamp }, stamp), /* @__PURE__ */ React5.createElement("small", null, r.members.find((m2) => m2.id === e.by)?.device || r.device || "\u672C\u673A", " \xB7 ", ago(e.time, now))), /* @__PURE__ */ React5.createElement("div", { className: "go-bubble" + (e.kind === "error" ? " error" : "") }, e.quote && /* @__PURE__ */ React5.createElement("div", { className: "go-quote cut" }, e.quote), to.map((id) => /* @__PURE__ */ React5.createElement("span", { key: id, className: "mention" }, "@ ", /* @__PURE__ */ React5.createElement(A2, { id, size: 16 }), " ", name(id))), /* @__PURE__ */ React5.createElement(Markdown, { text: long && !expanded ? body.split("\n")[0].slice(0, 148) : body }), long && /* @__PURE__ */ React5.createElement("button", { className: "go-original", "aria-expanded": expanded, onClick: () => expand(!expanded) }, expanded ? "\u6536\u8D77" : "\u770B\u539F\u6587 \xB7 " + body.length + " \u5B57", /* @__PURE__ */ React5.createElement(I2, { k: expanded ? "up" : "down", size: 12 })), body.includes("(cut here:") && /* @__PURE__ */ React5.createElement("small", { className: "line" }, "\u539F\u8BB0\u5F55\u5DF2\u622A\u65AD\uFF0C\u7F3A\u5931\u90E8\u5206\u65E0\u6CD5\u4ECE\u7FA4\u8BB0\u5F55\u6062\u590D\u3002"), e.attachments?.map((f2) => /* @__PURE__ */ React5.createElement("button", { key: f2.id, className: "chip", disabled: f2.away, onClick: () => send("file", { file: f2.id }) }, "\u67E5\u770B ", f2.name)), !!replies.length && /* @__PURE__ */ React5.createElement("button", { className: "go-original", onClick: () => showDialog({ kind: "review", question: e, replies }) }, "\u6C47\u603B\u56DE\u590D \xB7 ", replies.length, " \u6761 ", /* @__PURE__ */ React5.createElement(I2, { k: "right", size: 13 }))));
+  if (e.kind === "note" && !answer) return /* @__PURE__ */ React6.createElement("div", { className: "go-note" }, /* @__PURE__ */ React6.createElement("button", { disabled: !e.task && !r.reviews.some((x2) => x2.id === e.id), onClick: () => e.task ? pick(e.task, true) : details(e.by, null, e.id) }, /* @__PURE__ */ React6.createElement(A2, { id: e.by, size: 17 }), name(e.by), " ", e.message, stamp && /* @__PURE__ */ React6.createElement("small", null, " \xB7 ", stamp), e.state === "done" && /* @__PURE__ */ React6.createElement("span", null, " \xB7 ", ago(e.time, now))), e.submission && /* @__PURE__ */ React6.createElement("details", { className: "go-receipt" }, /* @__PURE__ */ React6.createElement("summary", null, "\u67E5\u770B\u63D0\u4EA4\u5185\u5BB9"), /* @__PURE__ */ React6.createElement(Markdown, { text: e.submission })), !!e.files?.length && /* @__PURE__ */ React6.createElement("div", { className: "row wrap" }, e.files.slice(0, 3).map((f2, i) => /* @__PURE__ */ React6.createElement("button", { className: "chip", key: i, title: f2, onClick: () => pick(e.task) }, /* @__PURE__ */ React6.createElement(I2, { k: "file", size: 13 }), f2.split("/").pop())), e.files.length > 3 && /* @__PURE__ */ React6.createElement("button", { className: "chip", onClick: () => pick(e.task) }, "+", e.files.length - 3)));
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-speech" + (mine ? " mine" : "") + (e.summary ? " synthesis" : "") }, answer && /* @__PURE__ */ React6.createElement("button", { className: "go-original", onClick: () => pick(e.task, true) }, "\u7B2C ", e.round, " \u8F6E \xB7 \u72EC\u7ACB\u63D0\u4EA4 \u203A"), e.start && r.each && /* @__PURE__ */ React6.createElement("small", null, "\u7B2C ", e.round, " \u8F6E \xB7 \u72EC\u7ACB\u4F5C\u7B54"), !mine && /* @__PURE__ */ React6.createElement("div", { className: "row" }, e.summary && /* @__PURE__ */ React6.createElement("b", { className: "blue" }, e.recap ? "\u6240\u9009\u56DE\u590D\u6C47\u603B" : r.each ? "\u7B2C " + e.round + " \u8F6E\u6C47\u603B" : "\u4EFB\u52A1\u6C47\u603B"), /* @__PURE__ */ React6.createElement("button", { className: "row go-speaker", title: "\u67E5\u770B\u6210\u5458\u4F1A\u8BDD", onClick: () => details(e.by, e.task, r.reviews.find((x2) => x2.event === e.id)?.id) }, /* @__PURE__ */ React6.createElement(A2, { id: e.by, size: 19 }), /* @__PURE__ */ React6.createElement("b", null, name(e.by))), stamp && /* @__PURE__ */ React6.createElement("small", { className: "go-modelstamp cut", title: stamp }, stamp), /* @__PURE__ */ React6.createElement("small", null, r.members.find((m2) => m2.id === e.by)?.device || r.device || "\u672C\u673A", " \xB7 ", ago(e.time, now))), /* @__PURE__ */ React6.createElement("div", { className: "go-bubble" + (e.kind === "error" ? " error" : "") }, e.quote && /* @__PURE__ */ React6.createElement("div", { className: "go-quote cut" }, e.quote), to.map((id) => /* @__PURE__ */ React6.createElement("span", { key: id, className: "mention" }, "@ ", /* @__PURE__ */ React6.createElement(A2, { id, size: 16 }), " ", name(id))), /* @__PURE__ */ React6.createElement(Markdown, { text: long && !expanded ? body.split("\n")[0].slice(0, 148) : body }), long && /* @__PURE__ */ React6.createElement("button", { className: "go-original", "aria-expanded": expanded, onClick: () => expand(!expanded) }, expanded ? "\u6536\u8D77" : "\u770B\u539F\u6587 \xB7 " + body.length + " \u5B57", /* @__PURE__ */ React6.createElement(I2, { k: expanded ? "up" : "down", size: 12 })), body.includes("(cut here:") && /* @__PURE__ */ React6.createElement("small", { className: "line" }, "\u539F\u8BB0\u5F55\u5DF2\u622A\u65AD\uFF0C\u7F3A\u5931\u90E8\u5206\u65E0\u6CD5\u4ECE\u7FA4\u8BB0\u5F55\u6062\u590D\u3002"), e.attachments?.map((f2) => /* @__PURE__ */ React6.createElement("button", { key: f2.id, className: "chip", disabled: f2.away, onClick: () => send("file", { file: f2.id }) }, "\u67E5\u770B ", f2.name)), !!replies.length && /* @__PURE__ */ React6.createElement("button", { className: "go-original", onClick: () => showDialog({ kind: "review", question: e, replies }) }, "\u6C47\u603B\u56DE\u590D \xB7 ", replies.length, " \u6761 ", /* @__PURE__ */ React6.createElement(I2, { k: "right", size: 13 }))));
 }
 function Room({ r, catalog, enter, act, waiting, newGroup, now, showDialog, drafts }) {
   const draft = drafts.current[r.id];
-  const [to, target] = useState4(draft?.to || ""), [op, mode] = useState4(draft?.op || "say"), [msg, type] = useState4(draft?.msg || ""), [openTask, setTask] = useState4(null), [collapsed, collapse] = useState4(false), [popup, pop] = useState4(false), [expanded, expand] = useState4(false);
-  const [files, set] = useState4(draft?.files || []), [reading, loading] = useState4(false);
-  const [nextRound, setRound] = useState4(draft?.nextRound || false);
-  useEffect2(() => {
+  const [to, target] = useState5(draft?.to || ""), [op, mode] = useState5(draft?.op || "say"), [msg, type] = useState5(draft?.msg || ""), [openTask, setTask] = useState5(null), [collapsed, collapse] = useState5(false), [popup, pop] = useState5(false), [expanded, expand] = useState5(false);
+  const [files, set] = useState5(draft?.files || []), [reading, loading] = useState5(false);
+  const [nextRound, setRound] = useState5(draft?.nextRound || false);
+  useEffect3(() => {
     drafts.current[r.id] = { msg, to, op, files, nextRound };
   }, [msg, to, op, files, nextRound]);
   const startRound = nextRound && !to && op === "say" && r.each && r.completed;
-  const log = useRef3(), follow = useRef3(true), input = useRef3();
-  const [spot, highlight] = useState4(null);
+  const log = useRef4(), follow = useRef4(true), input = useRef4();
+  const [spot, highlight] = useState5(null);
   const events = visibleEvents(r).filter((e) => !e.direct);
   const jobs = useLive(r, now);
   const latest = latestReview(r);
@@ -3289,8 +4137,8 @@ function Room({ r, catalog, enter, act, waiting, newGroup, now, showDialog, draf
       el?.animate([{ backgroundColor: "var(--active)" }, { backgroundColor: "transparent" }], { duration: 1700 });
     }));
   }
-  const actions = useRef3();
-  useLayoutEffect(() => {
+  const actions = useRef4();
+  useLayoutEffect2(() => {
     actions.current = { jump, pick };
   });
   function details(who, task, job, group = false) {
@@ -3315,7 +4163,7 @@ function Room({ r, catalog, enter, act, waiting, newGroup, now, showDialog, draf
     } }) });
   }
   const send = (op2, body = {}) => act(op2, { room: r.id, ...body });
-  useLayoutEffect(() => {
+  useLayoutEffect2(() => {
     if (follow.current && log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [events.at(-1)?.id, doing.length]);
   function setTarget(id = "", kind = "say") {
@@ -3339,20 +4187,20 @@ function Room({ r, catalog, enter, act, waiting, newGroup, now, showDialog, draf
       if (log.current) log.current.scrollTop = log.current.scrollHeight;
     }
   }
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-room" }, /* @__PURE__ */ React5.createElement("div", { className: "go-chat" }, /* @__PURE__ */ React5.createElement("header", { className: "row" }, /* @__PURE__ */ React5.createElement(Btn, { className: "round lift", k: "back", size: 22, title: "\u8FD4\u56DE\u8702\u5DE2", onClick: go }), /* @__PURE__ */ React5.createElement("button", { className: "go-name lift", onClick: () => details(null, null, null, true) }, /* @__PURE__ */ React5.createElement("b", { className: "cut" }, r.title), /* @__PURE__ */ React5.createElement("small", { className: "cut" }, r.members.length, " \u4E2A Agent \u548C\u4F60 \xB7 ", r.device || (r.members.some((m2) => m2.host) ? "\u8DE8\u8BBE\u5907" : "\u672C\u673A"))), /* @__PURE__ */ React5.createElement("span", { className: "grow" }), /* @__PURE__ */ React5.createElement("button", { className: "chip go-process", onClick: () => running ? details() : details(openTask ? r.tasks.find((t) => t.id === openTask)?.who : null, openTask) }, "\u5904\u7406\u8BE6\u60C5", running && /* @__PURE__ */ React5.createElement("i", { className: "go-jobmark" }))), /* @__PURE__ */ React5.createElement("div", { className: "go-log scroll grow", ref: log, onScroll: (e) => {
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-room" }, /* @__PURE__ */ React6.createElement("div", { className: "go-chat" }, /* @__PURE__ */ React6.createElement("header", { className: "row" }, /* @__PURE__ */ React6.createElement(Btn, { className: "round lift", k: "back", size: 22, title: "\u8FD4\u56DE\u8702\u5DE2", onClick: go }), /* @__PURE__ */ React6.createElement("button", { className: "go-name lift", onClick: () => details(null, null, null, true) }, /* @__PURE__ */ React6.createElement("b", { className: "cut" }, r.title), /* @__PURE__ */ React6.createElement("small", { className: "cut" }, r.members.length, " \u4E2A Agent \u548C\u4F60 \xB7 ", r.device || (r.members.some((m2) => m2.host) ? "\u8DE8\u8BBE\u5907" : "\u672C\u673A"))), /* @__PURE__ */ React6.createElement("span", { className: "grow" }), /* @__PURE__ */ React6.createElement("button", { className: "chip go-process", onClick: () => running ? details() : details(openTask ? r.tasks.find((t) => t.id === openTask)?.who : null, openTask) }, "\u5904\u7406\u8BE6\u60C5", running && /* @__PURE__ */ React6.createElement("i", { className: "go-jobmark" }))), /* @__PURE__ */ React6.createElement("div", { className: "go-log scroll grow", ref: log, onScroll: (e) => {
     const x2 = e.currentTarget;
     follow.current = x2.scrollHeight - x2.clientHeight - x2.scrollTop < 65;
-  } }, r.empty && /* @__PURE__ */ React5.createElement("div", { className: "go-blank" }, /* @__PURE__ */ React5.createElement(I2, { k: "chat", size: 26 }), /* @__PURE__ */ React5.createElement("b", null, "\u7B49\u5F85\u9996\u6761\u4EFB\u52A1"), /* @__PURE__ */ React5.createElement("small", null, "\u9879\u76EE\u5DF2\u521B\u5EFA\u3002\u53D1\u9001\u6D88\u606F\u540E\uFF0C\u6210\u5458\u624D\u4F1A\u5F00\u59CB", r.each ? "\u72EC\u7ACB\u4F5C\u7B54" : "\u534F\u4F5C", "\u3002")), events.map((e) => /* @__PURE__ */ React5.createElement("div", { key: e.id, "data-event": e.id }, /* @__PURE__ */ React5.createElement(Speech, { force: spot?.id === e.id ? spot : null, ...{ e, r, now, pick, send, catalog, showDialog, details } })))), /* @__PURE__ */ React5.createElement("div", { className: "go-dock" }, /* @__PURE__ */ React5.createElement(Pending, { ...{ r, send, busy: waiting } }), live && /* @__PURE__ */ React5.createElement("div", { className: "row" }, /* @__PURE__ */ React5.createElement(LiveBar, { ...{ jobs, expanded, expand, details, now } }), /* @__PURE__ */ React5.createElement(Btn, { k: "stop", className: "round lift", title: "\u5168\u90E8\u6682\u505C", disabled: !!waiting, onClick: () => send("stop") })), op === "say" && /* @__PURE__ */ React5.createElement("div", { className: "row wrap go-tools" }, r.each && !r.empty && !to && /* @__PURE__ */ React5.createElement("div", { className: "row go-switch" }, /* @__PURE__ */ React5.createElement("button", { "aria-pressed": !startRound, onClick: () => setRound(false) }, "\u7FA4\u804A"), /* @__PURE__ */ React5.createElement("button", { "aria-pressed": startRound, disabled: !r.completed || live, title: r.completed ? "\u5168\u5458\u91CD\u65B0\u72EC\u7ACB\u4F5C\u7B54\u5E76\u6C47\u603B" : "\u7B49\u5F85\u672C\u8F6E\u6C47\u603B\u5B8C\u6210", onClick: () => setRound(true) }, "\u65B0\u4E00\u8F6E")), /* @__PURE__ */ React5.createElement(Files, { ...{ files, set, loading }, disabled: !!waiting || reading })), /* @__PURE__ */ React5.createElement("div", { className: "go-compose row lift" }, /* @__PURE__ */ React5.createElement(Recipient, { ...{ r, to, popup, pop }, onChoose: (id) => setTarget(id, op), icon: (id) => /* @__PURE__ */ React5.createElement(A2, { id }) }), op === "add" && /* @__PURE__ */ React5.createElement("button", { className: "chip on", onClick: () => mode("say") }, "\u52A0\u4EFB\u52A1 \xD7"), /* @__PURE__ */ React5.createElement("textarea", { disabled: !!waiting, ref: input, rows: 1, value: msg, onChange: (e) => update(e.target.value), onKeyDown: (e) => {
+  } }, r.empty && /* @__PURE__ */ React6.createElement("div", { className: "go-blank" }, /* @__PURE__ */ React6.createElement(I2, { k: "chat", size: 26 }), /* @__PURE__ */ React6.createElement("b", null, "\u7B49\u5F85\u9996\u6761\u4EFB\u52A1"), /* @__PURE__ */ React6.createElement("small", null, "\u9879\u76EE\u5DF2\u521B\u5EFA\u3002\u53D1\u9001\u6D88\u606F\u540E\uFF0C\u6210\u5458\u624D\u4F1A\u5F00\u59CB", r.each ? "\u72EC\u7ACB\u4F5C\u7B54" : "\u534F\u4F5C", "\u3002")), events.map((e) => /* @__PURE__ */ React6.createElement("div", { key: e.id, "data-event": e.id }, /* @__PURE__ */ React6.createElement(Speech, { force: spot?.id === e.id ? spot : null, ...{ e, r, now, pick, send, catalog, showDialog, details } })))), /* @__PURE__ */ React6.createElement("div", { className: "go-dock" }, /* @__PURE__ */ React6.createElement(Pending, { ...{ r, send, busy: waiting } }), live && /* @__PURE__ */ React6.createElement("div", { className: "row" }, /* @__PURE__ */ React6.createElement(LiveBar, { ...{ jobs, expanded, expand, details, now } }), /* @__PURE__ */ React6.createElement(Btn, { k: "stop", className: "round lift", title: "\u5168\u90E8\u6682\u505C", disabled: !!waiting, onClick: () => send("stop") })), op === "say" && /* @__PURE__ */ React6.createElement("div", { className: "row wrap go-tools" }, r.each && !r.empty && !to && /* @__PURE__ */ React6.createElement("div", { className: "row go-switch" }, /* @__PURE__ */ React6.createElement("button", { "aria-pressed": !startRound, onClick: () => setRound(false) }, "\u7FA4\u804A"), /* @__PURE__ */ React6.createElement("button", { "aria-pressed": startRound, disabled: !r.completed || live, title: r.completed ? "\u5168\u5458\u91CD\u65B0\u72EC\u7ACB\u4F5C\u7B54\u5E76\u6C47\u603B" : "\u7B49\u5F85\u672C\u8F6E\u6C47\u603B\u5B8C\u6210", onClick: () => setRound(true) }, "\u65B0\u4E00\u8F6E")), /* @__PURE__ */ React6.createElement(Files, { ...{ files, set, loading }, disabled: !!waiting || reading })), /* @__PURE__ */ React6.createElement("div", { className: "go-compose row lift" }, /* @__PURE__ */ React6.createElement(Recipient, { ...{ r, to, popup, pop }, onChoose: (id) => setTarget(id, op), icon: (id) => /* @__PURE__ */ React6.createElement(A2, { id }) }), op === "add" && /* @__PURE__ */ React6.createElement("button", { className: "chip on", onClick: () => mode("say") }, "\u52A0\u4EFB\u52A1 \xD7"), /* @__PURE__ */ React6.createElement("textarea", { disabled: !!waiting, ref: input, rows: 1, value: msg, onChange: (e) => update(e.target.value), onKeyDown: (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) submit();
-  }, placeholder: startRound ? "\u8F93\u5165\u65B0\u95EE\u9898\uFF0C\u5168\u5458\u72EC\u7ACB\u4F5C\u7B54\u540E\u6C47\u603B\u2026" : op === "add" ? "\u4EFB\u52A1\u6807\u9898\uFF0C\u6700\u591A 180 \u5B57" : r.paused ? "\u53D1\u9001\u540E\u7EE7\u7EED\u534F\u4F5C\u2026" : to ? "\u5BF9 " + name(to) + " \u8BF4\u2026" : r.empty ? "\u8F93\u5165\u9996\u6761\u4EFB\u52A1\uFF0C\u53D1\u9001\u540E\u5F00\u59CB\u2026" : r.each ? "\u7FA4\u804A\u8865\u5145\uFF0C\u4E0D\u81EA\u52A8\u6C47\u603B\u2026" : "\u5BF9\u5927\u5BB6\u8BF4\u2026" }), /* @__PURE__ */ React5.createElement(Btn, { className: "round", k: "send", size: 21, title: op === "add" ? "\u786E\u8BA4\u6DFB\u52A0\u4EFB\u52A1" : "\u53D1\u9001\u6D88\u606F", disabled: !!waiting || reading || !msg.trim() && !(op === "say" && files.length), onClick: () => submit() })))), /* @__PURE__ */ React5.createElement("div", { className: "go-boardcol scroll" }, r.members.length > 1 && /* @__PURE__ */ React5.createElement("button", { className: "go-review row full glass", onClick: () => showDialog({ kind: "review" }) }, /* @__PURE__ */ React5.createElement("span", { className: "grow cut" }, r.each ? "\u72EC\u7ACB\u4F5C\u7B54" : "\u5206\u5DE5\u505A", " \xB7 ", r.review.leader ? name(r.review.leader) + " \u6C47\u603B" : "\u81EA\u52A8\u9009\u6C47\u603B\u4EBA"), /* @__PURE__ */ React5.createElement("span", { className: "blue" }, "\u6C47\u603B\u8BBE\u7F6E"), /* @__PURE__ */ React5.createElement(I2, { k: "right", size: 13 })), !!replies.length && !running && /* @__PURE__ */ React5.createElement("button", { className: "chip on go-recent-recap", onClick: () => showDialog({ kind: "review", question, replies }) }, latest?.extra && latest.source.question === question.id ? "\u91CD\u65B0\u6C47\u603B" : "\u6C47\u603B\u6700\u8FD1\u7684", " ", replies.length, " \u6761\u56DE\u590D"), awaiting && !r.paused && !running && /* @__PURE__ */ React5.createElement("button", { className: "chip on", disabled: !!waiting || !!doing.length, onClick: () => send("retryReview", { round: r.round, confirm: true }) }, doing.length ? "\u7B49\u5F85\u6C47\u603B" : "\u91CD\u65B0\u53D1\u8D77\u6C47\u603B"), /* @__PURE__ */ React5.createElement("button", { className: "go-members lift go-roster scroll", "aria-label": "\u7FA4\u6210\u5458", onClick: () => showDialog({ kind: "room", r }) }, r.members.map((m2) => {
+  }, placeholder: startRound ? "\u8F93\u5165\u65B0\u95EE\u9898\uFF0C\u5168\u5458\u72EC\u7ACB\u4F5C\u7B54\u540E\u6C47\u603B\u2026" : op === "add" ? "\u4EFB\u52A1\u6807\u9898\uFF0C\u6700\u591A 180 \u5B57" : r.paused ? "\u53D1\u9001\u540E\u7EE7\u7EED\u534F\u4F5C\u2026" : to ? "\u5BF9 " + name(to) + " \u8BF4\u2026" : r.empty ? "\u8F93\u5165\u9996\u6761\u4EFB\u52A1\uFF0C\u53D1\u9001\u540E\u5F00\u59CB\u2026" : r.each ? "\u7FA4\u804A\u8865\u5145\uFF0C\u4E0D\u81EA\u52A8\u6C47\u603B\u2026" : "\u5BF9\u5927\u5BB6\u8BF4\u2026" }), /* @__PURE__ */ React6.createElement(Btn, { className: "round", k: "send", size: 21, title: op === "add" ? "\u786E\u8BA4\u6DFB\u52A0\u4EFB\u52A1" : "\u53D1\u9001\u6D88\u606F", disabled: !!waiting || reading || !msg.trim() && !(op === "say" && files.length), onClick: () => submit() })))), /* @__PURE__ */ React6.createElement("div", { className: "go-boardcol scroll" }, r.members.length > 1 && /* @__PURE__ */ React6.createElement("button", { className: "go-review row full glass", onClick: () => showDialog({ kind: "review" }) }, /* @__PURE__ */ React6.createElement("span", { className: "grow cut" }, r.each ? "\u72EC\u7ACB\u4F5C\u7B54" : "\u5206\u5DE5\u505A", " \xB7 ", r.review.leader ? name(r.review.leader) + " \u6C47\u603B" : "\u81EA\u52A8\u9009\u6C47\u603B\u4EBA"), /* @__PURE__ */ React6.createElement("span", { className: "blue" }, "\u6C47\u603B\u8BBE\u7F6E"), /* @__PURE__ */ React6.createElement(I2, { k: "right", size: 13 })), !!replies.length && !running && /* @__PURE__ */ React6.createElement("button", { className: "chip on go-recent-recap", onClick: () => showDialog({ kind: "review", question, replies }) }, latest?.extra && latest.source.question === question.id ? "\u91CD\u65B0\u6C47\u603B" : "\u6C47\u603B\u6700\u8FD1\u7684", " ", replies.length, " \u6761\u56DE\u590D"), awaiting && !r.paused && !running && /* @__PURE__ */ React6.createElement("button", { className: "chip on", disabled: !!waiting || !!doing.length, onClick: () => send("retryReview", { round: r.round, confirm: true }) }, doing.length ? "\u7B49\u5F85\u6C47\u603B" : "\u91CD\u65B0\u53D1\u8D77\u6C47\u603B"), /* @__PURE__ */ React6.createElement("button", { className: "go-members lift go-roster scroll", "aria-label": "\u7FA4\u6210\u5458", onClick: () => showDialog({ kind: "room", r }) }, r.members.map((m2) => {
     const a = catalog.find((a2) => a2.id === m2.agent);
     const text = m2.host ? "\u5BF9\u65B9\u8BBE\u5907" : (m2.live ? "" : m2.previous ? "\u4E0A\u6B21 \xB7 " : "\u9884\u8BBE \xB7 ") + modelText(a, m2.selection || a?.defaults);
-    return /* @__PURE__ */ React5.createElement("span", { className: "row", key: m2.id, title: name(m2.agent) + " \xB7 " + text }, /* @__PURE__ */ React5.createElement(A2, { id: m2.agent, size: 19 }), /* @__PURE__ */ React5.createElement("span", { className: "cut" }, name(m2.agent)), /* @__PURE__ */ React5.createElement("small", { className: "cut grow" }, text), /* @__PURE__ */ React5.createElement(I2, { k: "right", size: 13 }));
-  })), /* @__PURE__ */ React5.createElement(TaskBoard, { ...{ r, send, details, now, busy: waiting, openTask, setTask, setTarget, collapsed, toggle: () => collapse(!collapsed), onAdd: () => setTarget("", "add") } })));
+    return /* @__PURE__ */ React6.createElement("span", { className: "row", key: m2.id, title: name(m2.agent) + " \xB7 " + text }, /* @__PURE__ */ React6.createElement(A2, { id: m2.agent, size: 19 }), /* @__PURE__ */ React6.createElement("span", { className: "cut" }, name(m2.agent)), /* @__PURE__ */ React6.createElement("small", { className: "cut grow" }, text), /* @__PURE__ */ React6.createElement(I2, { k: "right", size: 13 }));
+  })), /* @__PURE__ */ React6.createElement(TaskBoard, { ...{ r, send, details, now, busy: waiting, openTask, setTask, setTarget, collapsed, toggle: () => collapse(!collapsed), onAdd: () => setTarget("", "add") } })));
 }
 function Dialog({ title, close, children, waiting }) {
-  const box = useRef3();
-  useLayoutEffect(() => {
+  const box = useRef4();
+  useLayoutEffect2(() => {
     const previous = document.activeElement;
     const node = box.current;
     node.showModal();
@@ -3364,7 +4212,7 @@ function Dialog({ title, close, children, waiting }) {
       if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
   }, []);
-  return /* @__PURE__ */ React5.createElement("dialog", { className: "go-dialog", "aria-label": title, ref: box, onCancel: (e) => {
+  return /* @__PURE__ */ React6.createElement("dialog", { className: "go-dialog", "aria-label": title, ref: box, onCancel: (e) => {
     e.preventDefault();
     if (!waiting) close();
   }, onClick: (e) => {
@@ -3372,23 +4220,23 @@ function Dialog({ title, close, children, waiting }) {
       const b2 = box.current.getBoundingClientRect();
       if (e.clientX < b2.left || e.clientX > b2.right || e.clientY < b2.top || e.clientY > b2.bottom) close();
     }
-  } }, /* @__PURE__ */ React5.createElement("div", { className: "go-dialogtop row" }, /* @__PURE__ */ React5.createElement("h2", { className: "grow cut" }, title), /* @__PURE__ */ React5.createElement(Btn, { k: "cross", title: "\u5173\u95ED\u5F39\u7A97", onClick: close, disabled: !!waiting })), children);
+  } }, /* @__PURE__ */ React6.createElement("div", { className: "go-dialogtop row" }, /* @__PURE__ */ React6.createElement("h2", { className: "grow cut" }, title), /* @__PURE__ */ React6.createElement(Btn, { k: "cross", title: "\u5173\u95ED\u5F39\u7A97", onClick: close, disabled: !!waiting })), children);
 }
 function Diagram({ each }) {
-  const hex = (x2, y2, s, lit) => /* @__PURE__ */ React5.createElement("path", { key: x2 + "-" + y2, transform: "translate(" + x2 + " " + y2 + ") scale(" + s + ")", d: "M0-12 10.4-6V6L0 12-10.4 6V-6Z", fill: lit ? "var(--gold)" : "var(--soft)", fillOpacity: lit ? 0.5 : 1, stroke: "var(--sub)", strokeWidth: "1.3" });
-  return /* @__PURE__ */ React5.createElement("svg", { width: "102", height: "54", viewBox: "0 0 102 54", "aria-hidden": "true" }, /* @__PURE__ */ React5.createElement("g", { stroke: each ? "var(--sub)" : "var(--gold)", strokeWidth: each ? 1 : 1.9 }, /* @__PURE__ */ React5.createElement("path", { d: each ? "M27 17 62 24M38 27H62M27 37 62 30" : "M29 24 59 16M29 27H71M29 30 59 38" })), each ? /* @__PURE__ */ React5.createElement(React5.Fragment, null, hex(11, 12, 0.75, true), hex(26, 27, 0.75, true), hex(11, 42, 0.75, true), hex(80, 27, 1, false)) : /* @__PURE__ */ React5.createElement(React5.Fragment, null, hex(13, 27, 1.08, false), hex(70, 12, 0.75, true), hex(84, 27, 0.75, true), hex(70, 42, 0.75, true)));
+  const hex = (x2, y2, s, lit) => /* @__PURE__ */ React6.createElement("path", { key: x2 + "-" + y2, transform: "translate(" + x2 + " " + y2 + ") scale(" + s + ")", d: "M0-12 10.4-6V6L0 12-10.4 6V-6Z", fill: lit ? "var(--gold)" : "var(--soft)", fillOpacity: lit ? 0.5 : 1, stroke: "var(--sub)", strokeWidth: "1.3" });
+  return /* @__PURE__ */ React6.createElement("svg", { width: "102", height: "54", viewBox: "0 0 102 54", "aria-hidden": "true" }, /* @__PURE__ */ React6.createElement("g", { stroke: each ? "var(--sub)" : "var(--gold)", strokeWidth: each ? 1 : 1.9 }, /* @__PURE__ */ React6.createElement("path", { d: each ? "M27 17 62 24M38 27H62M27 37 62 30" : "M29 24 59 16M29 27H71M29 30 59 38" })), each ? /* @__PURE__ */ React6.createElement(React6.Fragment, null, hex(11, 12, 0.75, true), hex(26, 27, 0.75, true), hex(11, 42, 0.75, true), hex(80, 27, 1, false)) : /* @__PURE__ */ React6.createElement(React6.Fragment, null, hex(13, 27, 1.08, false), hex(70, 12, 0.75, true), hex(84, 27, 0.75, true), hex(70, 42, 0.75, true)));
 }
 var auth = (a) => a?.remote ? "\u5DF2\u8FDE\u63A5" : !a?.installed ? "\u672A\u5B89\u88C5" : a.auth === "unavailable" ? "\u8FDE\u63A5\u5931\u8D25" : !a.ready ? "\u9700\u8981\u767B\u5F55" : a.auth === "ok" ? "\u5DF2\u7528\u8D26\u53F7\u767B\u5F55" : "\u5DF2\u68C0\u6D4B\u5230";
 function NewRoom({ init, data, act, waiting, error }) {
-  const [project, rename] = useState4(""), [selections, pick] = useState4({});
-  const [each, how] = useState4(!!init.each), [goal, edit] = useState4(""), [confirm, review] = useState4(false);
+  const [project, rename] = useState5(""), [selections, pick] = useState5({});
+  const [each, how] = useState5(!!init.each), [goal, edit] = useState5(""), [confirm, review] = useState5(false);
   const all = data.catalog, ready = all.filter((a) => a.ready).map((a) => a.id);
-  const [folder, path] = useState4(""), [files, set] = useState4([]), [reading, loading] = useState4(false), [modes, permit] = useState4({});
+  const [folder, path] = useState5(""), [files, set] = useState5([]), [reading, loading] = useState5(false), [modes, permit] = useState5({});
   const local = all.filter((a) => a.ready && !a.remote).map((a) => a.id);
   const leadId = ready.find((id) => id === init.lead) || local.find((x2) => aid(x2) === aid(init.lead)) || local[0];
-  const [ids, setIds] = useState4(() => initialMembers(local, leadId, init.solo));
-  const [reviewer, configure] = useState4({ leader: "", focus: "" });
-  const [first, lead] = useState4([leadId].filter(Boolean));
+  const [ids, setIds] = useState5(() => initialMembers(local, leadId, init.solo));
+  const [reviewer, configure] = useState5({ leader: "", focus: "" });
+  const [first, lead] = useState5([leadId].filter(Boolean));
   const tool = (id) => all.find((a) => a.id === id);
   const title = (id) => name(id) + (tool(id)?.on ? " \xB7 " + tool(id).on : "");
   const access = (id) => modes[id] || tool(id)?.defaults?.mode || tool(id)?.modes?.[0];
@@ -3403,35 +4251,35 @@ function NewRoom({ init, data, act, waiting, error }) {
   const empty = !goal.trim();
   const choice = (id) => selections[id] || tool(id)?.defaults || {};
   const eligible = (!empty || !!project.trim() && !files.length) && ids.length >= (init.solo ? 1 : 2) && ids.length <= 8 && ids.some((id) => local.includes(id)) && ids.every((id) => ready.includes(id)) && !waiting && !reading;
-  const top = useRef3();
-  useLayoutEffect(() => {
+  const top = useRef4();
+  useLayoutEffect2(() => {
     top.current.closest("dialog").scrollTop = 0;
   }, [confirm]);
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-form", ref: top }, confirm ? /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("h3", null, empty ? "\u786E\u8BA4\u521B\u5EFA\u7A7A\u9879\u76EE" : "\u786E\u8BA4\u8FD0\u884C\u4EFB\u52A1"), project.trim() && /* @__PURE__ */ React5.createElement("b", { className: "pre" }, project.trim()), !init.solo && /* @__PURE__ */ React5.createElement("small", null, "\u6C47\u603B\u4EBA \xB7 ", reviewer.leader ? title(reviewer.leader) : "\u81EA\u52A8\u9009\u62E9\u9996\u4F4D\u5728\u7EBF\u6210\u5458", reviewer.focus && " \xB7 " + reviewer.focus), empty ? /* @__PURE__ */ React5.createElement("p", null, "\u53EA\u4FDD\u5B58\u9879\u76EE\u548C\u6210\u5458\u8BBE\u7F6E\u3002\u4E0D\u4F1A\u53D1\u9001\u6D88\u606F\u6216\u6D3E\u53D1\u4EFB\u52A1\u3002") : /* @__PURE__ */ React5.createElement("div", { className: "glass pre go-confirm" }, goal), /* @__PURE__ */ React5.createElement("div", { className: "row wrap" }, ordered.map((id) => /* @__PURE__ */ React5.createElement("span", { className: "chip", key: id }, /* @__PURE__ */ React5.createElement(A2, { id }), title(id), " ", tool(id)?.remote ? "" : modelText(tool(id), choice(id)), " \xB7 ", tool(id)?.remote ? "\u5BF9\u65B9\u8BBE\u5907\u6743\u9650" : modeTitle(access(id)))), init.solo ? "\u5355\u72EC\u5BF9\u8BDD" : each ? "\u5404\u60F3\u5404\u7684" : "\u5206\u5DE5\u505A"), !empty && /* @__PURE__ */ React5.createElement("p", null, "\u4EFB\u52A1\u4F1A\u53D1\u7ED9\u6240\u9009\u5DE5\u5177\uFF0C\u53EF\u80FD\u591A\u8F6E\u8C03\u7528\u6A21\u578B\u5E76\u6D88\u8017\u5404\u81EA\u7684\u989D\u5EA6\u3002\u6210\u5458\u6309\u5404\u81EA\u6743\u9650\u4F7F\u7528\u672C\u673A\u5DE5\u5177\u3002\u5DE5\u4F5C\u76EE\u5F55\u4E0D\u9650\u5236\u5B83\u4EEC\u8BBF\u95EE\u5176\u4ED6\u6587\u4EF6\u3002"), ids.some((id) => tool(id)?.remote) && /* @__PURE__ */ React5.createElement("p", null, "\u4EFB\u52A1\u4F1A\u53D1\u5F80\u9009\u4E2D\u7684\u53D7\u4FE1\u8BBE\u5907\u3002\u5404\u8BBE\u5907\u4F7F\u7528\u5404\u81EA\u6587\u4EF6\uFF0C\u9644\u4EF6\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\u3002"), files.length > 0 && /* @__PURE__ */ React5.createElement("div", { className: "go-inset" }, "\u5C06\u590D\u5236\u5230\u5DE5\u4F5C\u76EE\u5F55\u5E76\u4F9B\u6210\u5458\u8BFB\u53D6 \xB7 ", files.map((f2) => f2.name).join("\u3001")), /* @__PURE__ */ React5.createElement("div", { className: "go-inset" }, folder.trim() || data.work + " / \u4EFB\u52A1-\u2026"), /* @__PURE__ */ React5.createElement("div", { className: "row" }, /* @__PURE__ */ React5.createElement("button", { className: "chip", onClick: () => review(false), disabled: !!waiting }, "\u8FD4\u56DE\u4FEE\u6539"), /* @__PURE__ */ React5.createElement("span", { className: "grow" }), /* @__PURE__ */ React5.createElement("button", { className: "go-action", disabled: !eligible, onClick: () => act("create", { ...reviewer, each, agents: ordered, first, title: project.trim(), empty, selections, goal, confirm: true, files, modes, solo: !!init.solo, folder: folder.trim(), folderConfirm: !!folder.trim() }) }, waiting ? "\u5904\u7406\u4E2D\u2026" : empty ? "\u53EA\u521B\u5EFA\u9879\u76EE" : "\u786E\u8BA4\u5E76\u5F00\u59CB"))) : /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("h3", null, "\u9879\u76EE\u540D\u79F0 ", /* @__PURE__ */ React5.createElement("small", null, "\u53EA\u586B\u540D\u79F0\u5373\u53EF\u521B\u5EFA\u7A7A\u9879\u76EE")), /* @__PURE__ */ React5.createElement("input", { className: "go-path", "aria-label": "\u9879\u76EE\u540D\u79F0", value: project, onChange: (e) => rename(e.target.value), maxLength: 120, placeholder: "\u4F8B\u5982\uFF0C\u5B63\u5EA6\u590D\u76D8" }), /* @__PURE__ */ React5.createElement("h3", null, "\u9996\u6761\u4EFB\u52A1 ", /* @__PURE__ */ React5.createElement("small", null, "\u53EF\u9009\uFF0C\u786E\u8BA4\u5F00\u59CB\u540E\u624D\u4F1A\u53D1\u9001")), /* @__PURE__ */ React5.createElement("textarea", { rows: 2, placeholder: "\u7559\u7A7A\uFF0C\u7A0D\u540E\u5728\u9879\u76EE\u91CC\u53D1\u9001\u9700\u6C42", "aria-label": "\u9996\u6761\u4EFB\u52A1", value: goal, onChange: (e) => edit(e.target.value), maxLength: 1e4 }), /* @__PURE__ */ React5.createElement(Files, { ...{ files, set, loading }, disabled: !!waiting || reading }), !init.solo && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("h3", null, "\u600E\u4E48\u505A"), /* @__PURE__ */ React5.createElement("div", { className: "go-modes" }, [false, true].map((x2) => /* @__PURE__ */ React5.createElement("button", { key: "" + x2, "aria-pressed": x2 === each, onClick: () => how(x2) }, /* @__PURE__ */ React5.createElement(Diagram, { each: x2 }), /* @__PURE__ */ React5.createElement("b", null, x2 ? "\u5404\u60F3\u5404\u7684" : "\u5206\u5DE5\u505A"), /* @__PURE__ */ React5.createElement("span", null, x2 ? "\u90FD\u7B54\u4E00\u904D\uFF0C\u518D\u5408\u6210\u7ED3\u8BBA" : "\u62C6\u6210\u51E0\u4EF6\uFF0C\u5404\u505A\u4E00\u4EFD")))), /* @__PURE__ */ React5.createElement("h3", null, "\u53EB\u4E0A\u8C01 ", /* @__PURE__ */ React5.createElement("small", null, "2 \u81F3 8 \u4F4D\uFF0C\u81F3\u5C11\u4E00\u4F4D\u6765\u81EA\u672C\u673A")), /* @__PURE__ */ React5.createElement("div", { className: "row wrap" }, all.map((a) => /* @__PURE__ */ React5.createElement("button", { className: "chip", "aria-pressed": ids.includes(a.id), key: a.id, disabled: !a.ready, onClick: () => toggle(a.id) }, /* @__PURE__ */ React5.createElement(A2, { id: a.id, size: 22 }), title(a.id), !a.ready ? " \xB7 " + auth(a) : "")))), ids.length > 0 && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("h3", null, "\u6210\u5458\u8BBE\u7F6E ", /* @__PURE__ */ React5.createElement("small", null, "\u4EC5\u7528\u4E8E\u672C\u9879\u76EE")), /* @__PURE__ */ React5.createElement("div", { className: "go-choices" }, ids.map((id) => /* @__PURE__ */ React5.createElement("div", { className: "go-choicecard glass", key: id }, /* @__PURE__ */ React5.createElement("div", { className: "row" }, /* @__PURE__ */ React5.createElement(A2, { id, size: 22 }), /* @__PURE__ */ React5.createElement("span", { className: "grow cut" }, title(id)), tool(id)?.remote ? /* @__PURE__ */ React5.createElement("small", null, "\u5BF9\u65B9\u8BBE\u5907\u6743\u9650") : /* @__PURE__ */ React5.createElement(Mode, { id, modes: tool(id)?.modes, value: access(id), change: (v2) => permit({ ...modes, [id]: v2 }) })), tool(id) && !tool(id).remote && /* @__PURE__ */ React5.createElement(ModelPicker, { agent: tool(id), value: choice(id), change: (v2) => pick({ ...selections, [id]: v2 }), disabled: !!waiting }))))), !init.solo && !each && ids.length > 0 && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("h3", null, "\u7531\u8C01\u5F00\u5934"), /* @__PURE__ */ React5.createElement("div", { className: "row wrap" }, ids.map((id) => /* @__PURE__ */ React5.createElement("button", { className: "chip", key: id, "aria-pressed": first.includes(id), onClick: () => lead(first.includes(id) ? first.length > 1 ? first.filter((x2) => x2 !== id) : [id] : [id, ...first]) }, /* @__PURE__ */ React5.createElement(A2, { id }), title(id))))), !init.solo && ids.length > 1 && /* @__PURE__ */ React5.createElement(ReviewFields, { members: ordered.map((id) => ({ id, label: title(id) })), value: reviewer, set: configure }), /* @__PURE__ */ React5.createElement("h3", null, "\u5728\u54EA\u4E2A\u6587\u4EF6\u5939"), /* @__PURE__ */ React5.createElement("input", { className: "go-path", value: folder, onChange: (e) => path(e.target.value), "aria-label": "\u5DE5\u4F5C\u76EE\u5F55", placeholder: "\u7559\u7A7A\u5728 ~/DSH-\u8702\u5DE2 \u4E0B\u65B0\u5EFA\uFF0C\u6216\u586B\u7EDD\u5BF9\u8DEF\u5F84" }), /* @__PURE__ */ React5.createElement("div", { className: "row go-bottom" }, /* @__PURE__ */ React5.createElement("small", null, ids.length > 8 ? "\u6700\u591A\u9009\u62E9 8 \u4F4D\u6210\u5458" : !ids.some((id) => local.includes(id)) ? "\u8BF7\u81F3\u5C11\u9009\u62E9\u4E00\u4F4D\u672C\u673A\u6210\u5458" : empty ? files.length ? "\u9644\u4EF6\u9700\u8981\u9996\u6761\u4EFB\u52A1" : "\u4E0D\u542F\u52A8\u4EFB\u52A1" : "\u4E0B\u4E00\u6B65\u6838\u5BF9\u4EFB\u52A1\u4E0E\u6210\u5458"), /* @__PURE__ */ React5.createElement("span", { className: "grow" }), /* @__PURE__ */ React5.createElement("button", { className: "go-action", onClick: () => review(true), disabled: !eligible }, "\u4E0B\u4E00\u6B65"))), error && /* @__PURE__ */ React5.createElement("p", { role: "alert", className: "error" }, error));
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-form", ref: top }, confirm ? /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("h3", null, empty ? "\u786E\u8BA4\u521B\u5EFA\u7A7A\u9879\u76EE" : "\u786E\u8BA4\u8FD0\u884C\u4EFB\u52A1"), project.trim() && /* @__PURE__ */ React6.createElement("b", { className: "pre" }, project.trim()), !init.solo && /* @__PURE__ */ React6.createElement("small", null, "\u6C47\u603B\u4EBA \xB7 ", reviewer.leader ? title(reviewer.leader) : "\u81EA\u52A8\u9009\u62E9\u9996\u4F4D\u5728\u7EBF\u6210\u5458", reviewer.focus && " \xB7 " + reviewer.focus), empty ? /* @__PURE__ */ React6.createElement("p", null, "\u53EA\u4FDD\u5B58\u9879\u76EE\u548C\u6210\u5458\u8BBE\u7F6E\u3002\u4E0D\u4F1A\u53D1\u9001\u6D88\u606F\u6216\u6D3E\u53D1\u4EFB\u52A1\u3002") : /* @__PURE__ */ React6.createElement("div", { className: "glass pre go-confirm" }, goal), /* @__PURE__ */ React6.createElement("div", { className: "row wrap" }, ordered.map((id) => /* @__PURE__ */ React6.createElement("span", { className: "chip", key: id }, /* @__PURE__ */ React6.createElement(A2, { id }), title(id), " ", tool(id)?.remote ? "" : modelText(tool(id), choice(id)), " \xB7 ", tool(id)?.remote ? "\u5BF9\u65B9\u8BBE\u5907\u6743\u9650" : modeTitle(access(id)))), init.solo ? "\u5355\u72EC\u5BF9\u8BDD" : each ? "\u5404\u60F3\u5404\u7684" : "\u5206\u5DE5\u505A"), !empty && /* @__PURE__ */ React6.createElement("p", null, "\u4EFB\u52A1\u4F1A\u53D1\u7ED9\u6240\u9009\u5DE5\u5177\uFF0C\u53EF\u80FD\u591A\u8F6E\u8C03\u7528\u6A21\u578B\u5E76\u6D88\u8017\u5404\u81EA\u7684\u989D\u5EA6\u3002\u6210\u5458\u6309\u5404\u81EA\u6743\u9650\u4F7F\u7528\u672C\u673A\u5DE5\u5177\u3002\u5DE5\u4F5C\u76EE\u5F55\u4E0D\u9650\u5236\u5B83\u4EEC\u8BBF\u95EE\u5176\u4ED6\u6587\u4EF6\u3002"), ids.some((id) => tool(id)?.remote) && /* @__PURE__ */ React6.createElement("p", null, "\u4EFB\u52A1\u4F1A\u53D1\u5F80\u9009\u4E2D\u7684\u53D7\u4FE1\u8BBE\u5907\u3002\u5404\u8BBE\u5907\u4F7F\u7528\u5404\u81EA\u6587\u4EF6\uFF0C\u9644\u4EF6\u4EC5\u4FDD\u5B58\u5728\u672C\u673A\u3002"), files.length > 0 && /* @__PURE__ */ React6.createElement("div", { className: "go-inset" }, "\u5C06\u590D\u5236\u5230\u5DE5\u4F5C\u76EE\u5F55\u5E76\u4F9B\u6210\u5458\u8BFB\u53D6 \xB7 ", files.map((f2) => f2.name).join("\u3001")), /* @__PURE__ */ React6.createElement("div", { className: "go-inset" }, folder.trim() || data.work + " / \u4EFB\u52A1-\u2026"), /* @__PURE__ */ React6.createElement("div", { className: "row" }, /* @__PURE__ */ React6.createElement("button", { className: "chip", onClick: () => review(false), disabled: !!waiting }, "\u8FD4\u56DE\u4FEE\u6539"), /* @__PURE__ */ React6.createElement("span", { className: "grow" }), /* @__PURE__ */ React6.createElement("button", { className: "go-action", disabled: !eligible, onClick: () => act("create", { ...reviewer, each, agents: ordered, first, title: project.trim(), empty, selections, goal, confirm: true, files, modes, solo: !!init.solo, folder: folder.trim(), folderConfirm: !!folder.trim() }) }, waiting ? "\u5904\u7406\u4E2D\u2026" : empty ? "\u53EA\u521B\u5EFA\u9879\u76EE" : "\u786E\u8BA4\u5E76\u5F00\u59CB"))) : /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("h3", null, "\u9879\u76EE\u540D\u79F0 ", /* @__PURE__ */ React6.createElement("small", null, "\u53EA\u586B\u540D\u79F0\u5373\u53EF\u521B\u5EFA\u7A7A\u9879\u76EE")), /* @__PURE__ */ React6.createElement("input", { className: "go-path", "aria-label": "\u9879\u76EE\u540D\u79F0", value: project, onChange: (e) => rename(e.target.value), maxLength: 120, placeholder: "\u4F8B\u5982\uFF0C\u5B63\u5EA6\u590D\u76D8" }), /* @__PURE__ */ React6.createElement("h3", null, "\u9996\u6761\u4EFB\u52A1 ", /* @__PURE__ */ React6.createElement("small", null, "\u53EF\u9009\uFF0C\u786E\u8BA4\u5F00\u59CB\u540E\u624D\u4F1A\u53D1\u9001")), /* @__PURE__ */ React6.createElement("textarea", { rows: 2, placeholder: "\u7559\u7A7A\uFF0C\u7A0D\u540E\u5728\u9879\u76EE\u91CC\u53D1\u9001\u9700\u6C42", "aria-label": "\u9996\u6761\u4EFB\u52A1", value: goal, onChange: (e) => edit(e.target.value), maxLength: 1e4 }), /* @__PURE__ */ React6.createElement(Files, { ...{ files, set, loading }, disabled: !!waiting || reading }), !init.solo && /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("h3", null, "\u600E\u4E48\u505A"), /* @__PURE__ */ React6.createElement("div", { className: "go-modes" }, [false, true].map((x2) => /* @__PURE__ */ React6.createElement("button", { key: "" + x2, "aria-pressed": x2 === each, onClick: () => how(x2) }, /* @__PURE__ */ React6.createElement(Diagram, { each: x2 }), /* @__PURE__ */ React6.createElement("b", null, x2 ? "\u5404\u60F3\u5404\u7684" : "\u5206\u5DE5\u505A"), /* @__PURE__ */ React6.createElement("span", null, x2 ? "\u90FD\u7B54\u4E00\u904D\uFF0C\u518D\u5408\u6210\u7ED3\u8BBA" : "\u62C6\u6210\u51E0\u4EF6\uFF0C\u5404\u505A\u4E00\u4EFD")))), /* @__PURE__ */ React6.createElement("h3", null, "\u53EB\u4E0A\u8C01 ", /* @__PURE__ */ React6.createElement("small", null, "2 \u81F3 8 \u4F4D\uFF0C\u81F3\u5C11\u4E00\u4F4D\u6765\u81EA\u672C\u673A")), /* @__PURE__ */ React6.createElement("div", { className: "row wrap" }, all.map((a) => /* @__PURE__ */ React6.createElement("button", { className: "chip", "aria-pressed": ids.includes(a.id), key: a.id, disabled: !a.ready, onClick: () => toggle(a.id) }, /* @__PURE__ */ React6.createElement(A2, { id: a.id, size: 22 }), title(a.id), !a.ready ? " \xB7 " + auth(a) : "")))), ids.length > 0 && /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("h3", null, "\u6210\u5458\u8BBE\u7F6E ", /* @__PURE__ */ React6.createElement("small", null, "\u4EC5\u7528\u4E8E\u672C\u9879\u76EE")), /* @__PURE__ */ React6.createElement("div", { className: "go-choices" }, ids.map((id) => /* @__PURE__ */ React6.createElement("div", { className: "go-choicecard glass", key: id }, /* @__PURE__ */ React6.createElement("div", { className: "row" }, /* @__PURE__ */ React6.createElement(A2, { id, size: 22 }), /* @__PURE__ */ React6.createElement("span", { className: "grow cut" }, title(id)), tool(id)?.remote ? /* @__PURE__ */ React6.createElement("small", null, "\u5BF9\u65B9\u8BBE\u5907\u6743\u9650") : /* @__PURE__ */ React6.createElement(Mode, { id, modes: tool(id)?.modes, value: access(id), change: (v2) => permit({ ...modes, [id]: v2 }) })), tool(id) && !tool(id).remote && /* @__PURE__ */ React6.createElement(ModelPicker, { agent: tool(id), value: choice(id), change: (v2) => pick({ ...selections, [id]: v2 }), disabled: !!waiting }))))), !init.solo && !each && ids.length > 0 && /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("h3", null, "\u7531\u8C01\u5F00\u5934"), /* @__PURE__ */ React6.createElement("div", { className: "row wrap" }, ids.map((id) => /* @__PURE__ */ React6.createElement("button", { className: "chip", key: id, "aria-pressed": first.includes(id), onClick: () => lead(first.includes(id) ? first.length > 1 ? first.filter((x2) => x2 !== id) : [id] : [id, ...first]) }, /* @__PURE__ */ React6.createElement(A2, { id }), title(id))))), !init.solo && ids.length > 1 && /* @__PURE__ */ React6.createElement(ReviewFields, { members: ordered.map((id) => ({ id, label: title(id) })), value: reviewer, set: configure }), /* @__PURE__ */ React6.createElement("h3", null, "\u5728\u54EA\u4E2A\u6587\u4EF6\u5939"), /* @__PURE__ */ React6.createElement("input", { className: "go-path", value: folder, onChange: (e) => path(e.target.value), "aria-label": "\u5DE5\u4F5C\u76EE\u5F55", placeholder: "\u7559\u7A7A\u5728 ~/DSH-\u8702\u5DE2 \u4E0B\u65B0\u5EFA\uFF0C\u6216\u586B\u7EDD\u5BF9\u8DEF\u5F84" }), /* @__PURE__ */ React6.createElement("div", { className: "row go-bottom" }, /* @__PURE__ */ React6.createElement("small", null, ids.length > 8 ? "\u6700\u591A\u9009\u62E9 8 \u4F4D\u6210\u5458" : !ids.some((id) => local.includes(id)) ? "\u8BF7\u81F3\u5C11\u9009\u62E9\u4E00\u4F4D\u672C\u673A\u6210\u5458" : empty ? files.length ? "\u9644\u4EF6\u9700\u8981\u9996\u6761\u4EFB\u52A1" : "\u4E0D\u542F\u52A8\u4EFB\u52A1" : "\u4E0B\u4E00\u6B65\u6838\u5BF9\u4EFB\u52A1\u4E0E\u6210\u5458"), /* @__PURE__ */ React6.createElement("span", { className: "grow" }), /* @__PURE__ */ React6.createElement("button", { className: "go-action", onClick: () => review(true), disabled: !eligible }, "\u4E0B\u4E00\u6B65"))), error && /* @__PURE__ */ React6.createElement("p", { role: "alert", className: "error" }, error));
 }
 function Search({ rooms, enter, now }) {
-  const [q2, set] = useState4("");
+  const [q2, set] = useState5("");
   const word = q2.trim().toLowerCase();
-  return /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("input", { type: "search", value: q2, onChange: (e) => set(e.target.value), placeholder: "\u641C\u7D22\u7FA4\u540D\u3001\u6D88\u606F\u6216\u4EFB\u52A1", "aria-label": "\u641C\u7D22\u5BF9\u8BDD" }), /* @__PURE__ */ React5.createElement("div", { className: "go-results" }, rooms.filter((r) => !word || [r.title, ...r.tasks.map((t) => t.title), ...r.events.map((e) => e.message)].join(" ").toLowerCase().includes(word)).map((r) => /* @__PURE__ */ React5.createElement("button", { className: "row full", key: r.id, onClick: () => enter(r.id) }, /* @__PURE__ */ React5.createElement(I2, { k: "chat" }), /* @__PURE__ */ React5.createElement("b", { className: "grow cut" }, r.title), /* @__PURE__ */ React5.createElement("small", null, ago(r.updated, now))))), /* @__PURE__ */ React5.createElement("small", { className: "go-none" }, "\u6CA1\u6709\u5339\u914D\u7684\u5BF9\u8BDD"));
+  return /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("input", { type: "search", value: q2, onChange: (e) => set(e.target.value), placeholder: "\u641C\u7D22\u7FA4\u540D\u3001\u6D88\u606F\u6216\u4EFB\u52A1", "aria-label": "\u641C\u7D22\u5BF9\u8BDD" }), /* @__PURE__ */ React6.createElement("div", { className: "go-results" }, rooms.filter((r) => !word || [r.title, ...r.tasks.map((t) => t.title), ...r.events.map((e) => e.message)].join(" ").toLowerCase().includes(word)).map((r) => /* @__PURE__ */ React6.createElement("button", { className: "row full", key: r.id, onClick: () => enter(r.id) }, /* @__PURE__ */ React6.createElement(I2, { k: "chat" }), /* @__PURE__ */ React6.createElement("b", { className: "grow cut" }, r.title), /* @__PURE__ */ React6.createElement("small", null, ago(r.updated, now))))), /* @__PURE__ */ React6.createElement("small", { className: "go-none" }, "\u6CA1\u6709\u5339\u914D\u7684\u5BF9\u8BDD"));
 }
 function Extras({ page, net, catalog, act, waiting, showDialog, rooms, enter, now, newGroup }) {
-  if (page === "chat") return /* @__PURE__ */ React5.createElement("div", { className: "go-extra scroll" }, /* @__PURE__ */ React5.createElement("h1", null, "\u5BF9\u8BDD"), /* @__PURE__ */ React5.createElement("div", { className: "glass" }, /* @__PURE__ */ React5.createElement(Search, { ...{ rooms, enter, now } })), /* @__PURE__ */ React5.createElement("button", { className: "go-add", onClick: () => newGroup() }, /* @__PURE__ */ React5.createElement(I2, { k: "plus" }), "\u62C9\u4E00\u4E2A\u7FA4"));
-  if (page === "device") return /* @__PURE__ */ React5.createElement(Network, { ...{ net, act, waiting } });
-  return /* @__PURE__ */ React5.createElement("div", { className: "go-extra scroll" }, /* @__PURE__ */ React5.createElement("h1", null, "Agent"), /* @__PURE__ */ React5.createElement("div", { className: "row" }, /* @__PURE__ */ React5.createElement("span", { className: "grow" }, "\u5F53\u524D\u8702\u5DE2 \xB7 ", catalog.filter((a) => a.ready).length, " \u4E2A\u53EF\u7528"), /* @__PURE__ */ React5.createElement("button", { className: "chip", disabled: !!waiting, onClick: () => act("refresh") }, /* @__PURE__ */ React5.createElement(I2, { k: "refresh", size: 14 }), waiting ? "\u68C0\u6D4B\u4E2D\u2026" : "\u91CD\u65B0\u68C0\u6D4B")), /* @__PURE__ */ React5.createElement("div", { className: "glass" }, catalog.map((a) => /* @__PURE__ */ React5.createElement("button", { className: "row go-info full", key: a.id, onClick: () => showDialog({ kind: "agent", agent: a.id }) }, /* @__PURE__ */ React5.createElement(A2, { id: a.id, size: 30 }), /* @__PURE__ */ React5.createElement("div", { className: "grow" }, a.id === "claude" ? "Claude Code" : name(a.id), /* @__PURE__ */ React5.createElement("small", { className: "line" }, a.on || a.version, " \xB7 ", auth(a))), a.ready && /* @__PURE__ */ React5.createElement("span", { className: "go-modelstamp cut", title: modelText(a) }, a.checking ? "\u68C0\u6D4B\u4E2D\u2026" : a.modelError || modelText(a)), /* @__PURE__ */ React5.createElement("i", { className: "dot " + (a.ready ? "good" : "") }), /* @__PURE__ */ React5.createElement(I2, { k: "right" })))), /* @__PURE__ */ React5.createElement("small", { className: "line" }, "Agent \u5728\u5404\u81EA\u6240\u5728\u8BBE\u5907\u4E0A\u8FD0\u884C\uFF0C\u4F7F\u7528\u5404\u81EA\u7684\u8D26\u53F7\u548C\u989D\u5EA6\u3002\u6807\u4E3A\u300C\u5DF2\u68C0\u6D4B\u5230\u300D\u7684\u5DE5\u5177\u4F1A\u5728\u8FD0\u884C\u65F6\u9A8C\u8BC1\u8D26\u53F7\u3002\u9996\u6B21\u4F7F\u7528\u8BF7\u70B9\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u8BFB\u53D6\u6A21\u578B\u5217\u8868\u3002"));
+  if (page === "chat") return /* @__PURE__ */ React6.createElement("div", { className: "go-extra scroll" }, /* @__PURE__ */ React6.createElement("h1", null, "\u5BF9\u8BDD"), /* @__PURE__ */ React6.createElement("div", { className: "glass" }, /* @__PURE__ */ React6.createElement(Search, { ...{ rooms, enter, now } })), /* @__PURE__ */ React6.createElement("button", { className: "go-add", onClick: () => newGroup() }, /* @__PURE__ */ React6.createElement(I2, { k: "plus" }), "\u62C9\u4E00\u4E2A\u7FA4"));
+  if (page === "device") return /* @__PURE__ */ React6.createElement(Network, { ...{ net, act, waiting } });
+  return /* @__PURE__ */ React6.createElement("div", { className: "go-extra scroll" }, /* @__PURE__ */ React6.createElement("h1", null, "Agent"), /* @__PURE__ */ React6.createElement("div", { className: "row" }, /* @__PURE__ */ React6.createElement("span", { className: "grow" }, "\u5F53\u524D\u8702\u5DE2 \xB7 ", catalog.filter((a) => a.ready).length, " \u4E2A\u53EF\u7528"), /* @__PURE__ */ React6.createElement("button", { className: "chip", disabled: !!waiting, onClick: () => act("refresh") }, /* @__PURE__ */ React6.createElement(I2, { k: "refresh", size: 14 }), waiting ? "\u68C0\u6D4B\u4E2D\u2026" : "\u91CD\u65B0\u68C0\u6D4B")), /* @__PURE__ */ React6.createElement("div", { className: "glass" }, catalog.map((a) => /* @__PURE__ */ React6.createElement("button", { className: "row go-info full", key: a.id, onClick: () => showDialog({ kind: "agent", agent: a.id }) }, /* @__PURE__ */ React6.createElement(A2, { id: a.id, size: 30 }), /* @__PURE__ */ React6.createElement("div", { className: "grow" }, a.id === "claude" ? "Claude Code" : name(a.id), /* @__PURE__ */ React6.createElement("small", { className: "line" }, a.on || a.version, " \xB7 ", auth(a))), a.ready && /* @__PURE__ */ React6.createElement("span", { className: "go-modelstamp cut", title: modelText(a) }, a.checking ? "\u68C0\u6D4B\u4E2D\u2026" : a.modelError || modelText(a)), /* @__PURE__ */ React6.createElement("i", { className: "dot " + (a.ready ? "good" : "") }), /* @__PURE__ */ React6.createElement(I2, { k: "right" })))), /* @__PURE__ */ React6.createElement("small", { className: "line" }, "Agent \u5728\u5404\u81EA\u6240\u5728\u8BBE\u5907\u4E0A\u8FD0\u884C\uFF0C\u4F7F\u7528\u5404\u81EA\u7684\u8D26\u53F7\u548C\u989D\u5EA6\u3002\u6807\u4E3A\u300C\u5DF2\u68C0\u6D4B\u5230\u300D\u7684\u5DE5\u5177\u4F1A\u5728\u8FD0\u884C\u65F6\u9A8C\u8BC1\u8D26\u53F7\u3002\u9996\u6B21\u4F7F\u7528\u8BF7\u70B9\u300C\u91CD\u65B0\u68C0\u6D4B\u300D\u8BFB\u53D6\u6A21\u578B\u5217\u8868\u3002"));
 }
 function Sidebar({ page, net, navigate, rooms, selected, enter, showDialog, newGroup, read: read2, catalog }) {
-  const [filter, set] = useState4(0);
+  const [filter, set] = useState5(0);
   const shown = rooms.filter((r) => [true, busy(r), pending(r), (read2[r.id] || 0) < r.updated][filter]);
   const labels = { chat: "\u5BF9\u8BDD", hive: "\u8702\u5DE2", device: "\u8BBE\u5907", agent: "Agent" };
   const count = 1 + (net?.devices || []).filter((d) => d.online).length;
   const rows = catalog.filter((x2) => x2.installed).map((x2) => x2.id);
-  return /* @__PURE__ */ React5.createElement("aside", { className: "go-side" }, /* @__PURE__ */ React5.createElement("nav", null, Object.entries(labels).map(([k2, v2]) => /* @__PURE__ */ React5.createElement("button", { className: "row full " + (page === k2 ? "selected" : ""), key: k2, onClick: () => navigate(k2) }, /* @__PURE__ */ React5.createElement(I2, { k: k2, size: 18 }), /* @__PURE__ */ React5.createElement("span", { className: "grow" }, v2), /* @__PURE__ */ React5.createElement("small", null, k2 === "hive" ? rooms.filter(pending).length || "" : k2 === "device" ? count : "")))), /* @__PURE__ */ React5.createElement("div", { className: "go-tools row wrap" }, rows.map((id, i) => /* @__PURE__ */ React5.createElement("button", { key: id, className: "chip " + (i === 0 ? "ink" : ""), onClick: () => showDialog({ kind: "agent", agent: id }) }, /* @__PURE__ */ React5.createElement(A2, { id, size: 15, plain: true }), id === "claude" ? "Claude Code" : name(id), catalog.find((a) => a.id === id)?.on ? " \xB7 " + catalog.find((a) => a.id === id).on : ""))), /* @__PURE__ */ React5.createElement("div", { className: "row go-recent" }, /* @__PURE__ */ React5.createElement("b", { className: "grow" }, "\u6700\u8FD1"), /* @__PURE__ */ React5.createElement(Btn, { k: "edit", title: "\u65B0\u5EFA\u7FA4", onClick: () => newGroup() })), /* @__PURE__ */ React5.createElement("div", { className: "row go-filters" }, ["\u5168\u90E8", "\u8FD0\u884C\u4E2D", "\u5F85\u786E\u8BA4", "\u672A\u8BFB"].map((title, i) => /* @__PURE__ */ React5.createElement("button", { key: i, className: "chip " + (filter === i ? "ink" : ""), onClick: () => set(i) }, title))), /* @__PURE__ */ React5.createElement("div", { className: "scroll grow" }, [["\u4ECA\u5929", 0, 1], ["\u6628\u5929", 1, 2], ["\u66F4\u65E9", 2, Infinity]].map(([title, a, b2]) => {
+  return /* @__PURE__ */ React6.createElement("aside", { className: "go-side" }, /* @__PURE__ */ React6.createElement("nav", null, Object.entries(labels).map(([k2, v2]) => /* @__PURE__ */ React6.createElement("button", { className: "row full " + (page === k2 ? "selected" : ""), key: k2, onClick: () => navigate(k2) }, /* @__PURE__ */ React6.createElement(I2, { k: k2, size: 18 }), /* @__PURE__ */ React6.createElement("span", { className: "grow" }, v2), /* @__PURE__ */ React6.createElement("small", null, k2 === "hive" ? rooms.filter(pending).length || "" : k2 === "device" ? count : "")))), /* @__PURE__ */ React6.createElement("div", { className: "go-tools row wrap" }, rows.map((id, i) => /* @__PURE__ */ React6.createElement("button", { key: id, className: "chip " + (i === 0 ? "ink" : ""), onClick: () => showDialog({ kind: "agent", agent: id }) }, /* @__PURE__ */ React6.createElement(A2, { id, size: 15, plain: true }), id === "claude" ? "Claude Code" : name(id), catalog.find((a) => a.id === id)?.on ? " \xB7 " + catalog.find((a) => a.id === id).on : ""))), /* @__PURE__ */ React6.createElement("div", { className: "row go-recent" }, /* @__PURE__ */ React6.createElement("b", { className: "grow" }, "\u6700\u8FD1"), /* @__PURE__ */ React6.createElement(Btn, { k: "edit", title: "\u65B0\u5EFA\u7FA4", onClick: () => newGroup() })), /* @__PURE__ */ React6.createElement("div", { className: "row go-filters" }, ["\u5168\u90E8", "\u8FD0\u884C\u4E2D", "\u5F85\u786E\u8BA4", "\u672A\u8BFB"].map((title, i) => /* @__PURE__ */ React6.createElement("button", { key: i, className: "chip " + (filter === i ? "ink" : ""), onClick: () => set(i) }, title))), /* @__PURE__ */ React6.createElement("div", { className: "scroll grow" }, [["\u4ECA\u5929", 0, 1], ["\u6628\u5929", 1, 2], ["\u66F4\u65E9", 2, Infinity]].map(([title, a, b2]) => {
     const rows2 = shown.filter((r) => {
       const age = Math.floor(((/* @__PURE__ */ new Date()).setHours(24, 0, 0, 0) - r.updated) / 864e5);
       return age >= a && age < b2;
     });
-    return rows2.length ? /* @__PURE__ */ React5.createElement("div", { key: title }, /* @__PURE__ */ React5.createElement("small", { className: "line" }, title), rows2.map((r) => /* @__PURE__ */ React5.createElement("button", { className: "row full go-recentrow " + (selected === r.id || !selected && page === "hive" && r.id === shown[0].id ? "selected" : ""), key: r.id, onClick: () => enter(r.id) }, /* @__PURE__ */ React5.createElement("span", { className: "grow cut" }, r.title), (read2[r.id] || 0) < r.updated && /* @__PURE__ */ React5.createElement("i", { className: "dot" })))) : null;
-  }), !shown.length && /* @__PURE__ */ React5.createElement("small", { className: "line" }, "\u6682\u65E0\u5BF9\u8BDD")), /* @__PURE__ */ React5.createElement("div", { className: "row go-foot" }, /* @__PURE__ */ React5.createElement("i", { className: "dot good" }), /* @__PURE__ */ React5.createElement("div", { className: "grow" }, "\u672C\u673A", /* @__PURE__ */ React5.createElement("small", { className: "line" }, count + " \u53F0\u8BBE\u5907\u5728\u7EBF")), /* @__PURE__ */ React5.createElement(Btn, { k: "settings", title: "\u8702\u5DE2\u8BBE\u7F6E", onClick: () => showDialog({ kind: "settings" }) })));
+    return rows2.length ? /* @__PURE__ */ React6.createElement("div", { key: title }, /* @__PURE__ */ React6.createElement("small", { className: "line" }, title), rows2.map((r) => /* @__PURE__ */ React6.createElement("button", { className: "row full go-recentrow " + (selected === r.id || !selected && page === "hive" && r.id === shown[0].id ? "selected" : ""), key: r.id, onClick: () => enter(r.id) }, /* @__PURE__ */ React6.createElement("span", { className: "grow cut" }, r.title), (read2[r.id] || 0) < r.updated && /* @__PURE__ */ React6.createElement("i", { className: "dot" })))) : null;
+  }), !shown.length && /* @__PURE__ */ React6.createElement("small", { className: "line" }, "\u6682\u65E0\u5BF9\u8BDD")), /* @__PURE__ */ React6.createElement("div", { className: "row go-foot" }, /* @__PURE__ */ React6.createElement("i", { className: "dot good" }), /* @__PURE__ */ React6.createElement("div", { className: "grow" }, "\u672C\u673A", /* @__PURE__ */ React6.createElement("small", { className: "line" }, count + " \u53F0\u8BBE\u5907\u5728\u7EBF")), /* @__PURE__ */ React6.createElement(Btn, { k: "settings", title: "\u8702\u5DE2\u8BBE\u7F6E", onClick: () => showDialog({ kind: "settings" }) })));
 }
 async function request(op, fields) {
   const nonce = globalThis.crypto?.randomUUID?.() || Date.now() + "-" + Math.random().toString(16).slice(2);
@@ -3443,10 +4291,10 @@ async function request(op, fields) {
   return result;
 }
 function Panel({ exit, openSession }) {
-  const [data, show] = useState4(), [selected, go] = useState4(null), [waiting, setBusy] = useState4(""), [error, warn] = useState4(""), [init, dialog] = useState4(null);
-  const [page, setPage] = useState4("hive"), [fold, foldUp] = useState4(() => window.innerWidth <= 810), [theme, setTheme] = useState4(() => localStorage.getItem("hive.palette") || "auto");
-  const [now, setNow] = useState4(Date.now), [read2, mark] = useState4({});
-  const writing = useRef3(false), reading = useRef3(false), rev = useRef3(0), drafts = useRef3({});
+  const [data, show] = useState5(), [selected, go] = useState5(null), [waiting, setBusy] = useState5(""), [error, warn] = useState5(""), [init, dialog] = useState5(null);
+  const [page, setPage] = useState5("hive"), [fold, foldUp] = useState5(() => window.innerWidth <= 810), [theme, setTheme] = useState5(() => localStorage.getItem("hive.palette") || "auto");
+  const [now, setNow] = useState5(Date.now), [read2, mark] = useState5({});
+  const writing = useRef4(false), reading = useRef4(false), rev = useRef4(0), drafts = useRef4({});
   const rooms = data?.rooms || [];
   const room = rooms.find((r) => r.id === selected);
   const showDialog = (d) => {
@@ -3463,7 +4311,7 @@ function Panel({ exit, openSession }) {
     if (window.innerWidth <= 810) foldUp(true);
     if (id) mark((v2) => ({ ...v2, [id]: Date.now() }));
   }
-  useEffect2(() => {
+  useEffect3(() => {
     if (room?.updated) mark((v2) => v2[room.id] >= room.updated ? v2 : { ...v2, [room.id]: room.updated });
   }, [room?.id, room?.updated]);
   function navigate(k2) {
@@ -3507,17 +4355,17 @@ function Panel({ exit, openSession }) {
       }
     }
   }
-  useEffect2(() => {
+  useEffect3(() => {
     act("state");
   }, []);
   const interval = data?.catalog.some((a) => a.checking) ? 900 : rooms.some(busy) || room?.reviews.some((x2) => x2.state === "doing") ? 700 : 3e3;
-  useEffect2(() => {
+  useEffect3(() => {
     const id = setInterval(() => {
       if (!document.hidden) act("state");
     }, interval);
     return () => clearInterval(id);
   }, [interval]);
-  useEffect2(() => {
+  useEffect3(() => {
     function key(e) {
       if (e.isComposing || init || !data) return;
       if (e.key === "Escape" && document.querySelector(".gohive .go-recipient [aria-expanded=true]")) return;
@@ -3535,16 +4383,16 @@ function Panel({ exit, openSession }) {
     return () => window.removeEventListener("keydown", key, true);
   }, [!!init, !!room, !!data]);
   const catalog = data?.catalog || [];
-  const props = { net: data?.network, catalog, rooms, enter, act, showDialog, newGroup, now, waiting };
+  const props = { net: data?.network, catalog, rooms, enter, act, showDialog, newGroup, now, waiting, theme };
   const agent = init && (catalog.find((a) => a.id === init.agent) || catalog.find((a) => !a.remote && aid(a.id) === aid(init.agent)));
   const title = init && { new: init.solo ? "\u5355\u72EC\u5BF9\u8BDD" : "\u62C9\u4E00\u4E2A\u7FA4", settings: "\u8702\u5DE2\u8BBE\u7F6E", agent: name(init.agent), search: "\u641C\u7D22\u5BF9\u8BDD", review: init.question ? "\u6C47\u603B\u56DE\u590D" : "\u6C47\u603B\u8BBE\u7F6E", activity: "\u5904\u7406\u8BE6\u60C5", second: "\u8BF7\u5176\u4ED6\u6210\u5458\u590D\u6838", file: init.file?.name, room: init.r?.title }[init.kind];
-  return /* @__PURE__ */ React5.createElement("div", { className: "gohive", "data-palette": theme }, /* @__PURE__ */ React5.createElement("style", null, panel_default), /* @__PURE__ */ React5.createElement("div", { className: "go-titlebar row" }, /* @__PURE__ */ React5.createElement(Btn, { className: "go-fold", k: "panel", size: 20, "aria-expanded": !fold, title: fold ? "\u5C55\u5F00\u4FA7\u680F" : "\u6536\u8D77\u8702\u5DE2\u4FA7\u680F", onClick: () => foldUp(!fold) }), /* @__PURE__ */ React5.createElement("button", { className: "go-find row", onClick: () => showDialog({ kind: "search" }) }, /* @__PURE__ */ React5.createElement(I2, { k: "search", size: 16 }), /* @__PURE__ */ React5.createElement("span", { className: "grow cut" }, "\u641C\u7D22\u5BF9\u8BDD"), /* @__PURE__ */ React5.createElement("small", null, "\u2318 K")), /* @__PURE__ */ React5.createElement("span", { className: "grow" }), /* @__PURE__ */ React5.createElement("button", { className: "row go-exit", onClick: exit, "aria-label": "\u8FD4\u56DE DSH" }, /* @__PURE__ */ React5.createElement(I2, { k: "back", size: 14 }), "DSH")), data ? /* @__PURE__ */ React5.createElement("div", { className: "go-surface " + (fold ? "fold" : "") }, !fold && /* @__PURE__ */ React5.createElement(Sidebar, { ...props, ...{ navigate, page, selected, read: read2 } }), /* @__PURE__ */ React5.createElement("main", null, room ? /* @__PURE__ */ React5.createElement(Room, { key: room.id, r: room, ...props, drafts }) : page === "hive" ? /* @__PURE__ */ React5.createElement(Overview, { ...props }) : /* @__PURE__ */ React5.createElement(Extras, { ...props, page }))) : /* @__PURE__ */ React5.createElement("div", { className: "go-loader" }, /* @__PURE__ */ React5.createElement(I2, { k: "hive", size: 28 }), "\u6B63\u5728\u8FDE\u63A5\u672C\u673A\u8702\u5DE2\u2026"), error && !init && /* @__PURE__ */ React5.createElement("div", { role: "alert", className: "go-error" }, error, /* @__PURE__ */ React5.createElement("button", { className: "chip", onClick: () => {
+  return /* @__PURE__ */ React6.createElement("div", { className: "gohive", "data-palette": theme }, /* @__PURE__ */ React6.createElement("style", null, panel_default), /* @__PURE__ */ React6.createElement("div", { className: "go-titlebar row" }, /* @__PURE__ */ React6.createElement(Btn, { className: "go-fold", k: "panel", size: 20, "aria-expanded": !fold, title: fold ? "\u5C55\u5F00\u4FA7\u680F" : "\u6536\u8D77\u8702\u5DE2\u4FA7\u680F", onClick: () => foldUp(!fold) }), /* @__PURE__ */ React6.createElement("button", { className: "go-find row", onClick: () => showDialog({ kind: "search" }) }, /* @__PURE__ */ React6.createElement(I2, { k: "search", size: 16 }), /* @__PURE__ */ React6.createElement("span", { className: "grow cut" }, "\u641C\u7D22\u5BF9\u8BDD"), /* @__PURE__ */ React6.createElement("small", null, "\u2318 K")), /* @__PURE__ */ React6.createElement("span", { className: "grow" }), /* @__PURE__ */ React6.createElement("button", { className: "row go-exit", onClick: exit, "aria-label": "\u8FD4\u56DE DSH" }, /* @__PURE__ */ React6.createElement(I2, { k: "back", size: 14 }), "DSH")), data ? /* @__PURE__ */ React6.createElement("div", { className: "go-surface " + (fold ? "fold" : "") }, !fold && /* @__PURE__ */ React6.createElement(Sidebar, { ...props, ...{ navigate, page, selected, read: read2 } }), /* @__PURE__ */ React6.createElement("main", null, room ? /* @__PURE__ */ React6.createElement(Room, { key: room.id, r: room, ...props, drafts }) : page === "hive" ? /* @__PURE__ */ React6.createElement(Overview, { ...props }) : /* @__PURE__ */ React6.createElement(Extras, { ...props, page }))) : /* @__PURE__ */ React6.createElement("div", { className: "go-loader" }, /* @__PURE__ */ React6.createElement(I2, { k: "hive", size: 28 }), "\u6B63\u5728\u8FDE\u63A5\u672C\u673A\u8702\u5DE2\u2026"), error && !init && /* @__PURE__ */ React6.createElement("div", { role: "alert", className: "go-error" }, error, /* @__PURE__ */ React6.createElement("button", { className: "chip", onClick: () => {
     warn("");
     act("state");
-  } }, "\u5237\u65B0")), init && /* @__PURE__ */ React5.createElement(Dialog, { key: init.kind, ...{ title, close, waiting } }, init.kind === "review" && room && /* @__PURE__ */ React5.createElement(ReviewDialog, { r: room, ...{ init, act, waiting, error, close } }), init.kind === "file" && /* @__PURE__ */ React5.createElement(FilePreview, { file: init.file }), init.kind === "second" && room && /* @__PURE__ */ React5.createElement(SecondLook, { r: room, nav: init, close }), init.kind === "activity" && room && /* @__PURE__ */ React5.createElement(Activity, { r: room, nav: init, now, close, openFile: (fields) => act("file", { ...fields, room: room.id }), initial: init.member, preview: (member) => request("preview", { room: room.id, member }), openSession }), init.kind === "search" && /* @__PURE__ */ React5.createElement(Search, { ...props }), init.kind === "activity" && error && /* @__PURE__ */ React5.createElement("p", { role: "alert" }, error), init.kind === "new" && data && /* @__PURE__ */ React5.createElement(NewRoom, { ...{ init, data, act, waiting, error } }), init.kind === "settings" && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("h3", null, "\u5916\u89C2"), /* @__PURE__ */ React5.createElement("div", { className: "row wrap" }, ["auto", "light", "dark"].map((k2, i) => /* @__PURE__ */ React5.createElement("button", { className: "chip", "aria-pressed": theme === k2, key: k2, onClick: () => {
+  } }, "\u5237\u65B0")), init && /* @__PURE__ */ React6.createElement(Dialog, { key: init.kind, ...{ title, close, waiting } }, init.kind === "review" && room && /* @__PURE__ */ React6.createElement(ReviewDialog, { r: room, ...{ init, act, waiting, error, close } }), init.kind === "file" && /* @__PURE__ */ React6.createElement(FilePreview, { file: init.file }), init.kind === "second" && room && /* @__PURE__ */ React6.createElement(SecondLook, { r: room, nav: init, close }), init.kind === "activity" && room && /* @__PURE__ */ React6.createElement(Activity, { r: room, nav: init, now, close, openFile: (fields) => act("file", { ...fields, room: room.id }), initial: init.member, preview: (member) => request("preview", { room: room.id, member }), openSession }), init.kind === "search" && /* @__PURE__ */ React6.createElement(Search, { ...props }), init.kind === "activity" && error && /* @__PURE__ */ React6.createElement("p", { role: "alert" }, error), init.kind === "new" && data && /* @__PURE__ */ React6.createElement(NewRoom, { ...{ init, data, act, waiting, error } }), init.kind === "settings" && /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("h3", null, "\u5916\u89C2"), /* @__PURE__ */ React6.createElement("div", { className: "row wrap" }, ["auto", "light", "dark"].map((k2, i) => /* @__PURE__ */ React6.createElement("button", { className: "chip", "aria-pressed": theme === k2, key: k2, onClick: () => {
     setTheme(k2);
     localStorage.setItem("hive.palette", k2);
-  } }, ["\u8DDF\u968F\u7CFB\u7EDF", "\u6D45\u8272", "\u6DF1\u8272"][i])))), init.kind === "agent" && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("div", { className: "row" }, /* @__PURE__ */ React5.createElement(A2, { id: init.agent, size: 48 }), /* @__PURE__ */ React5.createElement("div", null, agent ? (agent.on || "\u672C\u673A") + " \xB7 " + auth(agent) : "\u672A\u68C0\u6D4B\u5230\u5DE5\u5177", /* @__PURE__ */ React5.createElement("small", { className: "line" }, agent?.version))), /* @__PURE__ */ React5.createElement("div", { className: "go-results" }, rooms.filter((r) => r.members.some((m2) => aid(m2.agent) === aid(init.agent))).map((r) => /* @__PURE__ */ React5.createElement("button", { key: r.id, className: "row full", onClick: () => enter(r.id) }, /* @__PURE__ */ React5.createElement(I2, { k: "chat" }), r.title))), agent?.id === "acp:workbuddy" && !agent.remote && /* @__PURE__ */ React5.createElement("p", null, "\u4F7F\u7528\u817E\u8BAF WorkBuddy Code CLI \u7684\u8D26\u53F7\u4E0E\u989D\u5EA6\u3002\u5B83\u4E0E WorkBuddy \u684C\u9762\u5E94\u7528\u7684\u767B\u5F55\u72B6\u6001\u53EF\u80FD\u4E0D\u540C\u3002"), agent?.id === "acp:workbuddy" && agent.installed && !agent.ready && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("p", null, agent.auth === "unavailable" ? "\u672A\u8FDE\u4E0A CLI\uFF0C\u8BF7\u5148\u91CD\u65B0\u68C0\u6D4B\u3002" : "\u8BF7\u5728\u7EC8\u7AEF\u8FD0\u884C\u4E0B\u9762\u7684\u547D\u4EE4\uFF0C\u6309\u63D0\u793A\u767B\u5F55\u6216\u8F93\u5165 /login\u3002\u5B8C\u6210\u540E\u91CD\u65B0\u68C0\u6D4B\u3002"), /* @__PURE__ */ React5.createElement("input", { className: "go-path", readOnly: true, "aria-label": "WorkBuddy \u767B\u5F55\u547D\u4EE4", onFocus: (e) => e.target.select(), value: "codebuddy" }), /* @__PURE__ */ React5.createElement("button", { disabled: !!waiting, className: "go-add", onClick: () => act("refresh") }, waiting ? "\u68C0\u6D4B\u4E2D\u2026" : "\u91CD\u65B0\u68C0\u6D4B\u767B\u5F55\u72B6\u6001"), error && /* @__PURE__ */ React5.createElement("p", { role: "alert" }, error)), agent?.id === "acp:pi" && /* @__PURE__ */ React5.createElement("p", null, "\u4F7F\u7528\u672C\u673A Pi \u7684\u6269\u5C55\u548C\u6743\u9650\u3002\u53EF\u5728\u4E0B\u65B9\u300C\u65B0\u4F1A\u8BDD\u9ED8\u8BA4\u8BBE\u7F6E\u300D\u4E2D\u9009\u62E9\u6A21\u578B\u3002\u8702\u5DE2\u5DE5\u5177\u53EA\u5728\u901A\u8FC7\u6B64\u63D2\u4EF6\u542F\u52A8\u7684 Pi \u4F1A\u8BDD\u5185\u52A0\u8F7D\u3002"), agent?.id === "acp:agy" && /* @__PURE__ */ React5.createElement("p", null, "\u901A\u8FC7 Antigravity CLI \u8FDE\u63A5\u3002", agent.installed ? "\u4F7F\u7528 CLI \u7684\u8D26\u53F7\u4E0E\u989D\u5EA6\u3002\u82E5\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C\u8BF7\u6309\u63D2\u4EF6\u8BF4\u660E\u5B8C\u6210 CLI \u767B\u5F55\u540E\u91CD\u65B0\u68C0\u6D4B\u3002" : "\u8BF7\u5B89\u88C5\u652F\u6301 agy acp \u7684 CLI \u540E\u91CD\u65B0\u68C0\u6D4B\u3002"), agent?.ready && !agent.remote && agent.defaults && /* @__PURE__ */ React5.createElement(Defaults, { ...{ agent, act, waiting, error } }), agent?.ready && !agent.remote && /* @__PURE__ */ React5.createElement("button", { className: "go-add", onClick: () => newGroup(agent.id, true) }, "\u5355\u72EC\u5BF9\u8BDD"), agent?.ready && /* @__PURE__ */ React5.createElement("button", { className: "go-add", onClick: () => newGroup(agent.id) }, "\u7531 ", name(init.agent), " \u7275\u5934\u5EFA\u7FA4")), init.kind === "room" && /* @__PURE__ */ React5.createElement(React5.Fragment, null, /* @__PURE__ */ React5.createElement("p", null, init.r.folder), /* @__PURE__ */ React5.createElement(Summary, { r: room || init.r, act }), (room || init.r).members.map((m2) => /* @__PURE__ */ React5.createElement(Member, { ...{ m: m2, catalog }, key: m2.id, busy: !!waiting, apply: (v2) => act("member", { room: init.r.id, member: m2.id, model: v2.model, effort: v2.effort, confirm: true }), save: (mode) => act("mode", { room: init.r.id, member: m2.id, mode, confirm: true }) })), error && /* @__PURE__ */ React5.createElement("p", { role: "alert", className: "error" }, error), /* @__PURE__ */ React5.createElement("button", { className: "go-add", disabled: !!waiting || (room || init.r).paused, onClick: () => act("stop", { room: init.r.id }).then((ok) => {
+  } }, ["\u8DDF\u968F\u7CFB\u7EDF", "\u6D45\u8272", "\u6DF1\u8272"][i])))), init.kind === "agent" && /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("div", { className: "row" }, /* @__PURE__ */ React6.createElement(A2, { id: init.agent, size: 48 }), /* @__PURE__ */ React6.createElement("div", null, agent ? (agent.on || "\u672C\u673A") + " \xB7 " + auth(agent) : "\u672A\u68C0\u6D4B\u5230\u5DE5\u5177", /* @__PURE__ */ React6.createElement("small", { className: "line" }, agent?.version))), /* @__PURE__ */ React6.createElement("div", { className: "go-results" }, rooms.filter((r) => r.members.some((m2) => aid(m2.agent) === aid(init.agent))).map((r) => /* @__PURE__ */ React6.createElement("button", { key: r.id, className: "row full", onClick: () => enter(r.id) }, /* @__PURE__ */ React6.createElement(I2, { k: "chat" }), r.title))), agent?.id === "acp:workbuddy" && !agent.remote && /* @__PURE__ */ React6.createElement("p", null, "\u4F7F\u7528\u817E\u8BAF WorkBuddy Code CLI \u7684\u8D26\u53F7\u4E0E\u989D\u5EA6\u3002\u5B83\u4E0E WorkBuddy \u684C\u9762\u5E94\u7528\u7684\u767B\u5F55\u72B6\u6001\u53EF\u80FD\u4E0D\u540C\u3002"), agent?.id === "acp:workbuddy" && agent.installed && !agent.ready && /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("p", null, agent.auth === "unavailable" ? "\u672A\u8FDE\u4E0A CLI\uFF0C\u8BF7\u5148\u91CD\u65B0\u68C0\u6D4B\u3002" : "\u8BF7\u5728\u7EC8\u7AEF\u8FD0\u884C\u4E0B\u9762\u7684\u547D\u4EE4\uFF0C\u6309\u63D0\u793A\u767B\u5F55\u6216\u8F93\u5165 /login\u3002\u5B8C\u6210\u540E\u91CD\u65B0\u68C0\u6D4B\u3002"), /* @__PURE__ */ React6.createElement("input", { className: "go-path", readOnly: true, "aria-label": "WorkBuddy \u767B\u5F55\u547D\u4EE4", onFocus: (e) => e.target.select(), value: "codebuddy" }), /* @__PURE__ */ React6.createElement("button", { disabled: !!waiting, className: "go-add", onClick: () => act("refresh") }, waiting ? "\u68C0\u6D4B\u4E2D\u2026" : "\u91CD\u65B0\u68C0\u6D4B\u767B\u5F55\u72B6\u6001"), error && /* @__PURE__ */ React6.createElement("p", { role: "alert" }, error)), agent?.id === "acp:pi" && /* @__PURE__ */ React6.createElement("p", null, "\u4F7F\u7528\u672C\u673A Pi \u7684\u6269\u5C55\u548C\u6743\u9650\u3002\u53EF\u5728\u4E0B\u65B9\u300C\u65B0\u4F1A\u8BDD\u9ED8\u8BA4\u8BBE\u7F6E\u300D\u4E2D\u9009\u62E9\u6A21\u578B\u3002\u8702\u5DE2\u5DE5\u5177\u53EA\u5728\u901A\u8FC7\u6B64\u63D2\u4EF6\u542F\u52A8\u7684 Pi \u4F1A\u8BDD\u5185\u52A0\u8F7D\u3002"), agent?.id === "acp:agy" && /* @__PURE__ */ React6.createElement("p", null, "\u901A\u8FC7 Antigravity CLI \u8FDE\u63A5\u3002", agent.installed ? "\u4F7F\u7528 CLI \u7684\u8D26\u53F7\u4E0E\u989D\u5EA6\u3002\u82E5\u63D0\u793A\u9700\u8981\u767B\u5F55\uFF0C\u8BF7\u6309\u63D2\u4EF6\u8BF4\u660E\u5B8C\u6210 CLI \u767B\u5F55\u540E\u91CD\u65B0\u68C0\u6D4B\u3002" : "\u8BF7\u5B89\u88C5\u652F\u6301 agy acp \u7684 CLI \u540E\u91CD\u65B0\u68C0\u6D4B\u3002"), agent?.ready && !agent.remote && agent.defaults && /* @__PURE__ */ React6.createElement(Defaults, { ...{ agent, act, waiting, error } }), agent?.ready && !agent.remote && /* @__PURE__ */ React6.createElement("button", { className: "go-add", onClick: () => newGroup(agent.id, true) }, "\u5355\u72EC\u5BF9\u8BDD"), agent?.ready && /* @__PURE__ */ React6.createElement("button", { className: "go-add", onClick: () => newGroup(agent.id) }, "\u7531 ", name(init.agent), " \u7275\u5934\u5EFA\u7FA4")), init.kind === "room" && /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("p", null, init.r.folder), /* @__PURE__ */ React6.createElement(Summary, { r: room || init.r, act }), (room || init.r).members.map((m2) => /* @__PURE__ */ React6.createElement(Member, { ...{ m: m2, catalog }, key: m2.id, busy: !!waiting, apply: (v2) => act("member", { room: init.r.id, member: m2.id, model: v2.model, effort: v2.effort, confirm: true }), save: (mode) => act("mode", { room: init.r.id, member: m2.id, mode, confirm: true }) })), error && /* @__PURE__ */ React6.createElement("p", { role: "alert", className: "error" }, error), /* @__PURE__ */ React6.createElement("button", { className: "go-add", disabled: !!waiting || (room || init.r).paused, onClick: () => act("stop", { room: init.r.id }).then((ok) => {
     if (ok) close();
   }) }, "\u5168\u90E8\u6682\u505C"))));
 }
@@ -3557,8 +4405,8 @@ function apply(ctx) {
     workspace.openSession(id);
     return true;
   };
-  ctx.slots.inject("main", () => ctx.slots.register({ name: "main", key: "local-hive" }, () => /* @__PURE__ */ React5.createElement(Panel, { openSession, exit: () => ctx.layout.selectPanel(null) })));
-  ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({ name: "sidebar.panellist", id: "local-hive", order: 16, label: "\u8702\u5DE2" }, ({ size }) => /* @__PURE__ */ React5.createElement(I2, { k: "hive", size })));
+  ctx.slots.inject("main", () => ctx.slots.register({ name: "main", key: "local-hive" }, () => /* @__PURE__ */ React6.createElement(Panel, { openSession, exit: () => ctx.layout.selectPanel(null) })));
+  ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({ name: "sidebar.panellist", id: "local-hive", order: 16, label: "\u8702\u5DE2" }, ({ size }) => /* @__PURE__ */ React6.createElement(I2, { k: "hive", size })));
 }
 
 return module.exports}})
