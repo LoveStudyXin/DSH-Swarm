@@ -51,19 +51,25 @@ test('模拟成员走真实建群、暂停与继续接口，拦截未确认、�
 test('必须从已认证桌面端提交',async()=>{
   let count=0
   const r=route(async b=>{count++;return {op:b.op}})
-  const check=async(kind,cookie,header='1')=>{
+  const check=async(peer,cookie,header='1',extra={})=>{
     const req=Readable.from([Buffer.from('{"op":"state"}')])
     req.method='POST'
-    req.headers={cookie,'x-local-hive':header,'content-type':'application/json'}
+    req.headers={cookie,'x-local-hive':header,'content-type':'application/json',host:'127.0.0.1:3080',...extra.headers}
+    if(extra.remoteAddress)req.socket={remoteAddress:extra.remoteAddress}
     let status
-    await r.handler(req,{writeHead:v=>{status=v},end:()=>{}},{principal:{kind}})
+    await r.handler(req,{writeHead:v=>{status=v},end:()=>{}},peer)
     return status
   }
-  assert.equal(await check('owner',''),403)
-  assert.equal(await check('guest','dsh-desktop-session=test'),403)
-  assert.equal(await check('owner','dsh-desktop-session=test','0'),400)
-  assert.equal(await check('owner','dsh-desktop-session=test'),200)
-  assert.equal(count,1)
+  assert.equal(await check({principal:{kind:'owner'}},''),403)
+  assert.equal(await check({principal:{kind:'guest'}},'dsh-desktop-session=test'),403)
+  assert.equal(await check({principal:{kind:'owner'}},'dsh-desktop-session=test','0'),400)
+  assert.equal(await check({principal:{kind:'owner'}},'dsh-desktop-session=test'),200)
+  assert.equal(await check({principal:{kind:'owner'}},'dsh-auth-a1b2c3=test'),200)
+  assert.equal(await check(undefined,'dsh-auth-a1b2c3=test','1',{remoteAddress:'127.0.0.1',headers:{origin:'http://127.0.0.1:3080','sec-fetch-site':'same-origin'}}),200)
+  assert.equal(await check(undefined,'dsh-auth-a1b2c3=test','1',{remoteAddress:'192.168.1.9'}),403)
+  assert.equal(await check(undefined,'dsh-auth-a1b2c3=test','1',{remoteAddress:'127.0.0.1',headers:{origin:'https://evil.example'}}),403)
+  assert.equal(await check(undefined,'','1',{remoteAddress:'127.0.0.1'}),403)
+  assert.equal(count,3)
 })
 
 import {readFile, readdir} from 'node:fs/promises'

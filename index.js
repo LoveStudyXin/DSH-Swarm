@@ -45,10 +45,17 @@ export function launch() {
     dispose(){if(proc.connected)proc.disconnect();stop()}
   }
 }
+const isLoopback=addr=>!addr||addr==='127.0.0.1'||addr==='::1'||addr==='::ffff:127.0.0.1'
+const hasSessionCookie=cookie=>/(?:^|;\s*)(?:dsh-desktop-session|dsh-auth-[A-Za-z0-9_-]+)=/.test(cookie||'')
+const sameOrigin=(origin,host)=>{
+  if(!origin)return true
+  try{return !host||new URL(origin).host===host}catch{return false}
+}
 export function route(request){
   return {kind:'exact',path:urlPath,auth:'required',async handler(req,res,peer){
     const send=(status,payload)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(payload))}
-    if(peer?.principal?.kind!=='owner'||peer.signal?.aborted||!/(?:^|;\s*)dsh-desktop-session=/.test(req.headers.cookie||''))return send(403,{error:'仅支持已登录的 DSH 桌面端'})
+    const peerOk=peer?.principal?peer.principal.kind==='owner':isLoopback(req.socket?.remoteAddress)&&sameOrigin(req.headers.origin,req.headers.host)&&req.headers['sec-fetch-site']!=='cross-site'
+    if(!peerOk||peer?.signal?.aborted||!hasSessionCookie(req.headers.cookie))return send(403,{error:'仅支持已登录的 DSH 桌面端'})
     if(req.method!=='POST'||req.headers['x-local-hive']!=='1'||req.headers['content-type']?.split(';')[0]!=='application/json')return send(400,{error:'无效请求'})
     try{
       const chunks=[];let n=0
