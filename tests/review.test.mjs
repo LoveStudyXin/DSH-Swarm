@@ -6,9 +6,10 @@ import {createEngine,sessionTrace} from '../engine.js'
 
 test('按轮次独立派题、切换汇总人、普通群聊单独汇总',async t=>{
   const agents=['acp:dsh','codex'], prompts=[]
+  const gate=Promise.withResolvers()
   const f=await stage(t,agents,async({text,agent,call})=>{
     if(text.startsWith('Everybody in')){prompts.push({agent,text});return '合并结果'}
-    if(text.startsWith('Summarize ONLY')){prompts.push({agent,text});return '补充汇总'}
+    if(text.startsWith('Summarize ONLY')){prompts.push({agent,text});await gate.promise;return '补充汇总'}
     if(text.startsWith('The person says'))return '跟进 '+agent
     await call('work',{done:(text.includes('第二题')?'第二份':'第一份')+agent+'x'.repeat(4200)})
     return 'PASS'
@@ -41,9 +42,20 @@ test('按轮次独立派题、切换汇总人、普通群聊单独汇总',async 
   assert.equal(replies.length,2)
   const body={room,question,leader:'codex',replies,confirm:true}
   await assert.rejects(send('recap',{...body,replies:[question]}))
-  await send('recap',body)
+  const live=await send('recap',body)
+  gate.resolve()
+  const active=live.rooms[0].reviews.at(-1)
+  assert.equal(active.state,'doing')
+  assert.equal(active.who,'codex')
+  assert.equal(live.rooms[0].tasks.length,2)
   const end=await state()
   assert.equal(prompts.length,3)
+  const review=end.reviews.at(-1)
+  assert.equal(review.id,active.id)
+  assert.equal(review.state,'done')
+  assert.equal(review.event,end.events.at(-1).id)
+  assert.equal(review.round,2)
+  assert.deepEqual(review.source.replies,replies)
   assert.ok(end.events.find(e=>e.message==='补充汇总'&&e.summary&&e.recap.replies.length===2))
   await engine.close()
 })
@@ -63,6 +75,7 @@ test('没有正文不标记为已汇总，允许更换汇总人后明确重试',
   const {selected:room}=await send('create',{agents,goal:'问题',each:true,confirm:true})
   await f.settle()
   assert.equal((await send('state')).rooms[0].completed,false)
+  assert.equal((await send('state')).rooms[0].reviews.at(-1).state,'failed')
   await send('review',{room,leader:'codex',confirm:true})
   await f.settle()
   assert.equal((await send('state')).rooms[0].completed,false)

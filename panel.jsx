@@ -1,5 +1,7 @@
+import {Recipient,ReviewLine,FilePreview,useLive,LiveBar} from './room-tools.jsx'
+import {activeMember,latestReview,duration,blockers} from './board.js'
 import {Markdown} from './markdown.jsx'
-import {ReviewFields,ReviewDialog,Activity} from './review.jsx'
+import {ReviewFields,ReviewDialog,Activity,SecondLook} from './review.jsx'
 import * as React from 'react'
 import {modelText,ModelPicker,Defaults,Summary,Mode,Member,Assign,Files,Network,download,modeTitle} from './controls.jsx'
 import css from './panel.css'
@@ -41,7 +43,7 @@ function StepList({t}){
 }
 function Events({rows,enter,now}){
   return rows.map(e=><button className="go-event" key={e.room+e.id} onClick={()=>enter(e.room)} title={e.message}>
-    <A id={e.by}/>{!!e.to?.length&&e.to[0]!=='you'&&<><I k="right" size={12}/><A id={e.to[0]}/></>}<span className="cut grow">{e.message}</span><small>{ago(e.time,now)}</small>
+    <A id={e.by}/>{!!e.to?.length&&e.to[0]!=='you'&&<><I k="right" size={12}/><A id={e.to[0]}/></>}<span className="cut grow">{e.roomTitle&&<b>{e.roomTitle} · </b>}{e.message}</span><small>{ago(e.time,now)}</small>
   </button>)
 }
 function Timeline({events,now,head,setHead}){
@@ -66,9 +68,8 @@ function Timeline({events,now,head,setHead}){
     </div>
   </div>
 }
-function Honey({devices,rows,allEvents,rooms,enter,now,head,setHead,newGroup}){
+function Honey({devices,rows,allEvents,rooms,enter,now,head,setHead,newGroup,pick,setPick}){
   const [ref,{width:w,height:h}]=useBox()
-  const [pick,setPick]=useState(null)
   const geometryKey=devices.map(d=>d.cells.length).join(',')
   const model=useMemo(()=>layout(w,h,devices),[w,h,geometryKey])
   const selected=pick?devices[pick.d]?.cells[pick.i]:null
@@ -88,11 +89,12 @@ function Honey({devices,rows,allEvents,rooms,enter,now,head,setHead,newGroup}){
         return <React.Fragment key={d}>
           {cells.map(({x,y},i)=>{
             const c=dev.cells[i],r=model.r,hot=c.busy,task=c.task,is=pick&&pick.d===d&&pick.i===i,progress=task?.step/(task?.steps?.length||1)||0
-            const title=name(c.agent)+' · '+dev.label+(task?' · '+task.title:'')
+            const title=name(c.agent)+' · '+dev.label+ (c.room?' · '+rooms.find(item=>item.id===c.room)?.title:'')+(task?' · '+task.title:'')
             return <button key={i} className={'go-cell'+(hot?' hot':'')+(is?' picked':'')} aria-label={title} title={title}
-              onClick={e=>{e.stopPropagation();setPick(is?null:{d,i})}} style={{left:x,top:y,width:2*r,height:2*r,opacity:selected&&!is?.51:1}}>
+              onClick={e=>{e.stopPropagation();if(is&&related)enter(related.id);else setPick(is?null:{d,i})}} style={{left:x,top:y,width:2*r,height:2*r,opacity:selected&&!is?.51:1}}>
               <svg className="go-net" viewBox="-23 -23 46 46"><path d={model.unit} fill="var(--cell)" stroke={is?'var(--blue)':'var(--rim)'} strokeWidth={is?2:1}/>
-                {task&&<><path d={model.unit} fill="var(--gold)" opacity=".25" style={{clipPath:'inset('+(90-progress*80)+'% 0 0)'}}/><path d={model.unit} fill="none" stroke="var(--gold)" strokeWidth="1.8" pathLength={100} strokeDasharray="24 76"/></>}
+                {task&&<path d={model.unit} fill="var(--gold)" opacity=".25" style={{clipPath:'inset('+(90-progress*80)+'% 0 0)'}}/>}
+                {hot&&<path className="go-spin" d={model.unit} fill="none" stroke="var(--gold)" strokeWidth="1.8" pathLength={100} strokeDasharray="24 76"/>}
               </svg>
               <A id={c.agent} size={r*.96} plain/>{c.waiting&&<sup>?</sup>}
             </button>
@@ -109,12 +111,12 @@ function Honey({devices,rows,allEvents,rooms,enter,now,head,setHead,newGroup}){
       {selected?.task&&<div className="go-inset"><b>{selected.task.title}</b><StepList t={selected.task}/></div>}
       {selected?.doing&&<p>{selected.doing}</p>}
       {!selected&&<div className="row wrap">{device.cells.map((c,i)=><button key={i} className="chip" onClick={()=>setPick({d:pick.d,i})}><A id={c.agent}/>{name(c.agent)}</button>)}</div>}
-      <Events rows={rows.filter(e=>!selected||aid(e.by)===aid(target)||e.to?.includes(aid(target))).slice(0,3)} {...{enter,now}}/>
+      <Events rows={rows.filter(e=>!selected||(!related||e.room===related.id)&&(e.by===selected.id||e.to?.includes(selected.id))).slice(0,3)} {...{enter,now}}/>
     </div>}
   </div>
 }
-function Overview({rooms,catalog,enter,newGroup,now}){
-  const [head,setHead]=useState(0)
+function Overview({rooms,catalog,enter,newGroup,now,act,waiting}){
+  const [head,setHead]=useState(0),[pick,setPick]=useState(null)
   const at=rewind(rooms,head),rows=activity(at),devices=scene(at,catalog)
   const cells=devices.flatMap(d=>d.cells).filter(c=>c.agent!=='you')
   const count=cells.filter(c=>c.busy).length
@@ -137,8 +139,21 @@ function Overview({rooms,catalog,enter,newGroup,now}){
 
       </div>
     </section>
-    <Honey {...{devices,rooms:at,rows,enter,now,head,setHead,newGroup,allEvents:activity(rooms)}}/>
+    <Honey {...{devices,rooms:at,pick,setPick,rows,enter,now,head,setHead,newGroup,allEvents:activity(rooms)}}/>
     <section className="go-news"><div className="go-label"><b>动态</b></div><div className="scroll">
+      {!head&&at.filter(pending).map(r=><section key={r.id}>
+        <button className="go-ref full cut" onClick={()=>enter(r.id)}>{r.title} ›</button>
+        <Pending r={r} busy={waiting} send={(op,b)=>act(op,{room:r.id,...b})}/>
+      </section>)}
+      {at.flatMap(r=>r.members.filter(m=>m.busy||m.waiting).map(m=><button key={r.id+'-'+m.id} className="go-live full" onClick={()=>{
+        const match=c=>c.room===r.id&&c.id===m.id
+        const d=devices.findIndex(device=>device.cells.some(match))
+        if(d<0)enter(r.id)
+        else setPick({d,i:devices[d].cells.findIndex(match)})
+      }}>
+        <span className="row"><A id={m.agent}/><b>{name(m.agent)}</b><small className="cut">{r.title}</small></span>
+        <small className="line cut">{m.waiting?'等你决定':m.doing||holding(r,m.id)?.title||'工作中'}</small>
+      </button>))}
       <Events {...{rows,enter,now}}/>{!rows.length&&<small>还没有动态</small>}
     </div></section>
   </div>
@@ -149,16 +164,28 @@ function Answer({q,options=[],free=true,send,busy}){
     {free&&<div className="row"><input className="grow" value={v} placeholder="输入回复" onChange={e=>set(e.target.value)}/><button className="chip on" disabled={busy||!v.trim()} onClick={()=>send({text:v})}>回复</button></div>}
   </div>
 }
-function TaskBoard({r,send,busy,openTask,setTask,setTarget,onAdd,collapsed,toggle}){
+function Pending({r,send,busy}){
+  const questions=r.tasks.filter(t=>t.state==='need')
+  const asks=r.members.flatMap(m=>m.asks.map(a=>({m,a})))
+  if(!questions.length&&!asks.length)return null
+  return <div className="go-pending glass scroll">
+    <b className="blue">等你决定 · {asks.length+questions.length}</b>
+    {asks.map(({m,a})=><Answer key={m.id+a.id} q={[name(m.agent),a.title,a.text].filter(Boolean).join('\n')} options={a.options} free={a.free} busy={!!busy} send={body=>send('ask',{...body,member:m.id,ask:a.id})}/>)}
+    {questions.map(t=><Answer key={t.id} q={name(t.who)+' · '+t.question} options={t.options} busy={!!busy} send={body=>send('answer',{...body,task:t.id})}/>)}
+  </div>
+}
+function TaskBoard({r,send,busy,openTask,setTask,setTarget,onAdd,collapsed,toggle,details,now}){
   const done=r.tasks.filter(t=>t.state==='done').length
   return <div className="go-board glass scroll">
-    <button className="row full" onClick={toggle}><b className="grow">看板</b><small>{r.tasks.length} 件做完 {done} 件</small><I k={collapsed?'up':'down'} size={14}/></button>
+    <button className="row full" aria-expanded={!collapsed} onClick={toggle}><b className="grow">看板</b><small>{r.each?'独立作答':'任务'} {done}/{r.tasks.length}{r.failed?' · '+r.failed+' 未提交':''}</small><I k={collapsed?'up':'down'} size={14}/></button>
     <Meter tasks={r.tasks}/>
+    {(collapsed?r.reviews.filter(x=>x.round===r.round).slice(-1):r.reviews.filter(x=>x.round===r.round).reverse()).map(x=><ReviewLine key={x.id} {...{r,x,details}}/>)}
+    {collapsed&&r.tasks.filter(t=>['need','doing'].includes(t.state)).slice(0,1).map(t=><button className="go-ref full cut" key={t.id} onClick={()=>details(t.who,t.id)}>{name(t.who)} · {t.state==='need'?'等你决定':'进行中'} · {t.title}</button>)}
+    {blockers(r,now).map((note,i)=><small className="line" key={i}>{note}</small>)}
     {!collapsed&&<>
-      {r.members.flatMap(m=>m.asks.map(a=><Answer key={m.id+a.id} q={[name(m.agent),a.title,a.text].filter(Boolean).join('\n')} options={a.options} free={a.free} busy={!!busy} send={body=>send('ask',{...body,member:m.id,ask:a.id})}/>))}
       {r.tasks.map(t=>{
         const finished=t.state==='done',who=r.members.find(m=>m.id===t.who)
-        return <div key={t.id} className="go-task">
+        return <div key={t.id} data-task={t.id} className="go-task">
           <button className="row full" aria-expanded={t.id===openTask} title={t.title} onClick={()=>setTask(openTask===t.id?null:t.id)}>
             <span className={'go-status '+t.state}>{t.state==='failed'?'!':finished?<I k="check" size={11}/>:t.state==='need'?'?':''}</span>
             <span className={'grow cut '+(finished?'strike':'')}>{r.each?name(who?.agent||t.who)||t.title:t.title}</span>
@@ -166,10 +193,13 @@ function TaskBoard({r,send,busy,openTask,setTask,setTarget,onAdd,collapsed,toggl
             {t.who&&<A id={who?.agent||t.who}/>}
           </button>
           {(openTask===t.id||t.state==='need')&&<div className="go-taskbody">
+            <div className="row wrap">
+              {t.who&&<button className="chip on" onClick={()=>details(t.who,t.id)}>处理详情</button>}
+              {t.since&&<small>{duration(t.since,t.state==='doing'?now:t.time)}</small>}
+            </div>
             {!!t.steps?.length&&<StepList t={t}/>}
             {!!(t.result||t.details)&&<Markdown text={t.result||t.details}/>}
-            {!!t.files?.length&&<div className="pre small">{t.files.map(path=><button className="chip" key={path} disabled={!!busy} onClick={()=>send('file',{task:t.id,path})}>下载 {path}</button>)}</div>}
-            {t.state==='need'&&(<Answer q={t.question} options={t.options} busy={!!busy} send={body=>send('answer',{...body,task:t.id})}/>)}
+            {!!t.files?.length&&<div className="pre small">{t.files.map(path=><button className="chip" key={path} disabled={!!busy} onClick={()=>send('file',{task:t.id,path})}>查看 {path}</button>)}</div>}
             {!finished&&t.state!=='failed'&&<Assign {...{r,t,send,busy}}/>}
             {t.who&&<button className="chip on" onClick={()=>setTarget(t.who)}>补一句给 {name(t.who)}</button>}
             {!t.who&&!t.details&&<small>等待成员认领</small>}
@@ -189,45 +219,101 @@ function repliesAfter(events,question){
   }
   return replies
 }
-function Speech({e,r,now,pick,send,catalog,showDialog}){
-  const long=!e.summary&&e.message.length>600
+function Speech({e,r,now,pick,send,catalog,showDialog,details,force}){
+  const body=(r.each&&e.submission)||e.message
+  const long=!e.summary&&body.length>600
   const [expanded,expand]=useState(false)
+  useEffect(()=>{if(force)expand(true)},[force])
   const member=r.members.find(m=>m.id===e.by)
   const stamp=e.selection&&modelText(catalog.find(a=>a.id===member?.agent),e.selection,true)
   const to=[].concat(e.to||[]).filter(v=>v!=='you'),mine=e.by==='you'
   const replies=mine&&e.kind==='say'&&!to.length&&r.members.length>1?repliesAfter(r.events,e):[]
-  if(e.kind==='note')return <div className="go-note">
-    <button disabled={!r.tasks.some(t=>t.id===e.task)} onClick={()=>pick(e.task)}><A id={e.by} size={17}/>{name(e.by)} {e.message}{stamp&&<small> · {stamp}</small>}
+  const answer=r.each&&e.submission
+  if(e.kind==='note'&&!answer)return <div className="go-note">
+    <button disabled={!e.task&&!r.reviews.some(x=>x.id===e.id)} onClick={()=>e.task?pick(e.task,true):details(e.by,null,e.id)}><A id={e.by} size={17}/>{name(e.by)} {e.message}{stamp&&<small> · {stamp}</small>}
       {e.state==='done'&&<span> · {ago(e.time,now)}</span>}
     </button>
     {e.submission&&<details className="go-receipt"><summary>查看提交内容</summary><Markdown text={e.submission}/></details>}
     {!!e.files?.length&&<div className="row wrap">{e.files.slice(0,3).map((f,i)=><button className="chip" key={i} title={f} onClick={()=>pick(e.task)}><I k="file" size={13}/>{f.split('/').pop()}</button>)}{e.files.length>3&&<button className="chip" onClick={()=>pick(e.task)}>+{e.files.length-3}</button>}</div>}
   </div>
   return <div className={'go-speech'+(mine?' mine':'')+(e.summary?' synthesis':'')}>
+    {answer&&<button className="go-original" onClick={()=>pick(e.task,true)}>第 {e.round} 轮 · 独立提交 ›</button>}
     {e.start&&r.each&&<small>第 {e.round} 轮 · 独立作答</small>}
-    {!mine&&<div className="row">{e.summary&&<b className="blue">{e.recap?'所选回复汇总':r.each?'第 '+e.round+' 轮汇总':'任务汇总'}</b>}<button className="row go-speaker" title="查看成员会话" onClick={()=>showDialog({kind:'activity',member:e.by})}><A id={e.by} size={19}/><b>{name(e.by)}</b></button>{stamp&&<small className="go-modelstamp cut" title={stamp}>{stamp}</small>}<small>{r.members.find(m=>m.id===e.by)?.device||r.device||'本机'} · {ago(e.time,now)}</small></div>}
+    {!mine&&<div className="row">{e.summary&&<b className="blue">{e.recap?'所选回复汇总':r.each?'第 '+e.round+' 轮汇总':'任务汇总'}</b>}<button className="row go-speaker" title="查看成员会话" onClick={()=>details(e.by,e.task,r.reviews.find(x=>x.event===e.id)?.id)}><A id={e.by} size={19}/><b>{name(e.by)}</b></button>{stamp&&<small className="go-modelstamp cut" title={stamp}>{stamp}</small>}<small>{r.members.find(m=>m.id===e.by)?.device||r.device||'本机'} · {ago(e.time,now)}</small></div>}
     <div className={'go-bubble'+(e.kind==='error'?' error':'')}>{e.quote&&<div className="go-quote cut">{e.quote}</div>}
       {to.map(id=><span key={id} className="mention">@ <A id={id} size={16}/> {name(id)}</span>)}
-      <Markdown text={long&&!expanded?e.message.split('\n')[0].slice(0,148):e.message}/>
-      {long&&<button className="go-original" aria-expanded={expanded} onClick={()=>expand(!expanded)}>{expanded?'收起':'看原文 · '+e.message.length+' 字'}<I k={expanded?'up':'down'} size={12}/></button>}
-      {e.message.includes('(cut here:')&&<small className="line">原记录已截断，缺失部分无法从群记录恢复。</small>}
-      {e.attachments?.map(f=><button key={f.id} className="chip" onClick={()=>send('file',{file:f.id})}>下载 {f.name}</button>)}
+      <Markdown text={long&&!expanded?body.split('\n')[0].slice(0,148):body}/>
+      {long&&<button className="go-original" aria-expanded={expanded} onClick={()=>expand(!expanded)}>{expanded?'收起':'看原文 · '+body.length+' 字'}<I k={expanded?'up':'down'} size={12}/></button>}
+      {body.includes('(cut here:')&&<small className="line">原记录已截断，缺失部分无法从群记录恢复。</small>}
+      {e.attachments?.map(f=><button key={f.id} className="chip" disabled={f.away} onClick={()=>send('file',{file:f.id})}>查看 {f.name}</button>)}
       {!!replies.length&&<button className="go-original" onClick={()=>showDialog({kind:'review',question:e,replies})}>汇总回复 · {replies.length} 条 <I k="right" size={13}/></button>}
     </div>
   </div>
 }
 function Room({r,catalog,enter,act,waiting,newGroup,now,showDialog,drafts}){
-  const [to,target]=useState(''),[op,mode]=useState('say'),[msg,type]=useState(drafts.current[r.id]||''),[openTask,setTask]=useState(null),[collapsed,collapse]=useState(false),[popup,pop]=useState(false),[expanded,expand]=useState(false)
-  const [files,set]=useState([]),[reading,loading]=useState(false)
-  const [nextRound,setRound]=useState(false)
+  const draft=drafts.current[r.id]
+  const [to,target]=useState(draft?.to||''),[op,mode]=useState(draft?.op||'say'),[msg,type]=useState(draft?.msg||''),[openTask,setTask]=useState(null),[collapsed,collapse]=useState(false),[popup,pop]=useState(false),[expanded,expand]=useState(false)
+  const [files,set]=useState(draft?.files||[]),[reading,loading]=useState(false)
+  const [nextRound,setRound]=useState(draft?.nextRound||false)
+  useEffect(()=>{drafts.current[r.id]={msg,to,op,files,nextRound}},[msg,to,op,files,nextRound])
   const startRound=nextRound&&!to&&op==='say'&&r.each&&r.completed
   const log=useRef(),follow=useRef(true),input=useRef()
-  const events=visibleEvents(r).filter(e=>!e.direct&&(!e.state||e.state!=='need'))
+  const [spot,highlight]=useState(null)
+  const events=visibleEvents(r).filter(e=>!e.direct)
+  const jobs=useLive(r,now)
+  const latest=latestReview(r)
+  const running=r.reviews.some(x=>x.state==='doing')
+  const live=jobs.length>0&&!r.paused
   const doing=r.members.filter(m=>m.busy)
   const question=r.events.findLast(e=>e.kind==='say'&&e.by==='you')
   const replies=question&&!question.to?.length&&!question.start&&r.members.length>1?repliesAfter(r.events,question):[]
   const awaiting=!r.completed&&r.tasks.length>0&&r.tasks.every(t=>['done','failed'].includes(t.state))
-  const pick=id=>{collapse(false);setTask(id)}
+  function pick(id,scroll=false){
+    if(id&&!r.tasks.some(t=>t.id===id)){
+      const earlier=r.past.find(t=>t.id===id)
+      if(earlier?.rev)jump(earlier.rev)
+      return
+    }
+    setTask(id)
+    if(id)collapse(false)
+    if(scroll&&id)requestAnimationFrame(()=>document.querySelector('.gohive [data-task="'+CSS.escape(id)+'"]')?.scrollIntoView({block:'nearest'}))
+  }
+  function jump(id){
+    const e=r.events.find(x=>x.id===id)
+    if(!e)return
+    if(!events.some(x=>x.id===id)){
+      if(e.task&&r.tasks.some(t=>t.id===e.task))pick(e.task,true)
+      else if(e.task&&r.past.some(t=>t.id===e.task&&t.rev!==id))jump(r.past.find(t=>t.id===e.task).rev)
+      return
+    }
+    follow.current=false;highlight({id})
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{
+      const el=log.current?.querySelector('[data-event="'+CSS.escape(id)+'"]')
+      el?.scrollIntoView({block:'center'})
+      el?.animate([{backgroundColor:'var(--active)'},{backgroundColor:'transparent'}],{duration:1700})
+    }))
+  }
+  // The dialog can outlive this snapshot while a member submits their answer.
+  const actions=useRef()
+  useLayoutEffect(()=>{actions.current={jump,pick}})
+  function details(who,task,job,group=false){
+    const member=who||activeMember(r)
+    if(!task&&!job&&!group){
+      job=r.reviews.findLast(x=>x.who===member&&x.round===r.round)?.id
+      if(!job)task=r.tasks.find(t=>t.who===member)?.id
+    }
+    if(task||job)pick(task||null)
+    function focusReview(id){
+      collapse(false);setTask(null)
+      requestAnimationFrame(()=>{
+        const row=document.querySelector('.gohive [data-review="'+CSS.escape(id)+'"]')
+        row?.scrollIntoView({block:'nearest'});row?.focus()
+      })
+    }
+    showDialog({kind:'activity',member,task,job,group,pick:(...args)=>actions.current.pick(...args),jump:id=>actions.current.jump(id),focusReview,target:setTarget,second:id=>showDialog({kind:'second',member:id,fill:draft=>{
+      setTarget(id);update([msg,draft].filter(Boolean).join('\n\n'))
+    }})})
+  }
   const send=(op,body={})=>act(op,{room:r.id,...body})
   useLayoutEffect(()=>{if(follow.current&&log.current)log.current.scrollTop=log.current.scrollHeight},[events.at(-1)?.id,doing.length])
   function setTarget(id='',kind='say'){
@@ -235,43 +321,44 @@ function Room({r,catalog,enter,act,waiting,newGroup,now,showDialog,drafts}){
     setRound(false);mode(kind);target(id);pop(false);input.current?.focus()
   }
   const go=()=>enter(null)
-  const update=s=>{type(s);drafts.current[r.id]=s}
+  const update=type
   async function submit(){
-    if(!msg.trim()||waiting||reading)return
+    if((!msg.trim()&&!(op==="say"&&files.length))||waiting||reading)return
     if(await send(startRound?'round':op,{text:msg,to,round:r.round,files:op==='say'?files:undefined})){if(op==='say')set([]);update('');setRound(false);mode('say');target('');follow.current=true;if(log.current)log.current.scrollTop=log.current.scrollHeight}
   }
   return <div className="go-room">
     <div className="go-chat">
       <header className="row"><Btn className="round lift" k="back" size={22} title="返回蜂巢" onClick={go}/>
-        <button className="go-name lift" onClick={()=>showDialog({kind:'room',r})}><b className="cut">{r.title}</b><small className="cut">{r.members.length} 个 Agent 和你 · {r.device||(r.members.some(m=>m.host)?'跨设备':'本机')}</small></button>
+        <button className="go-name lift" onClick={()=>details(null,null,null,true)}><b className="cut">{r.title}</b><small className="cut">{r.members.length} 个 Agent 和你 · {r.device||(r.members.some(m=>m.host)?'跨设备':'本机')}</small></button>
         <span className="grow"/>
-        <button className="chip go-process" onClick={()=>showDialog({kind:'activity'})}>处理详情</button>
+        <button className="chip go-process" onClick={()=>running?details():details(openTask?r.tasks.find(t=>t.id===openTask)?.who:null,openTask)}>处理详情{running&&<i className="go-jobmark"/>}</button>
       </header>
       <div className="go-log scroll grow" ref={log} onScroll={e=>{const x=e.currentTarget;follow.current=x.scrollHeight-x.clientHeight-x.scrollTop<65}}>
         {r.empty&&<div className="go-blank"><I k="chat" size={26}/><b>等待首条任务</b><small>项目已创建。发送消息后，成员才会开始{r.each?'独立作答':'协作'}。</small></div>}
-        {events.map(e=><Speech key={e.id} {...{e,r,now,pick,send,catalog,showDialog}}/>)}
+        {events.map(e=><div key={e.id} data-event={e.id}><Speech force={spot?.id===e.id?spot:null} {...{e,r,now,pick,send,catalog,showDialog,details}}/></div>)}
       </div>
       <div className="go-dock">
-        {!!doing.length&&!r.paused&&<div className="row">
-          <div className="lift grow go-doing">{doing.slice(0,expanded?doing.length:1).map((m,i)=><button className="row full" key={m.id} onClick={()=>expand(!expanded)}><A id={m.agent} size={19}/><b>{name(m.agent)}</b><span className="grow cut">{m.doing||holding(r,m.id)?.title||'工作中'}</span>{!i&&doing.length>1&&!expanded?'+'+(doing.length-1):''}<I k={expanded?'down':'up'}/></button>)}</div>
+        <Pending {...{r,send,busy:waiting}}/>
+        {live&&<div className="row">
+          <LiveBar {...{jobs,expanded,expand,details,now}}/>
           <Btn k="stop" className="round lift" title={'全部暂停'} disabled={!!waiting} onClick={()=>send('stop')}/>
         </div>}
 
-        {popup&&<div className="go-menu lift">{['',...r.members.map(m=>m.id)].map(id=><button className="row" key={id} onClick={()=>setTarget(id,op)}>{id&&<A id={id}/>}{id?name(id):'大家'}</button>)}</div>}
+
         {op==="say"&&<div className="row wrap go-tools">
           {r.each&&!r.empty&&!to&&<div className="row go-switch">
             <button aria-pressed={!startRound} onClick={()=>setRound(false)}>群聊</button>
-            <button aria-pressed={startRound} disabled={!r.completed||!!doing.length} title={r.completed?'全员重新独立作答并汇总':'等待本轮汇总完成'} onClick={()=>setRound(true)}>新一轮</button>
+            <button aria-pressed={startRound} disabled={!r.completed||live} title={r.completed?'全员重新独立作答并汇总':'等待本轮汇总完成'} onClick={()=>setRound(true)}>新一轮</button>
           </div>}
           <Files {...{files,set,loading}} disabled={!!waiting||reading}/>
         </div>}
         <div className="go-compose row lift">
 
-            <button className="go-to" aria-label="选择收件人" onClick={()=>pop(!popup)}>@{name(to)}</button>
+            <Recipient {...{r,to,popup,pop}} onChoose={id=>setTarget(id,op)} icon={id=><A id={id}/>}/>
             {op==='add'&&<button className="chip on" onClick={()=>mode('say')}>加任务 ×</button>}
             <textarea disabled={!!waiting} ref={input} rows={1} value={msg} onChange={e=>update(e.target.value)} onKeyDown={e=>{if((e.metaKey||e.ctrlKey)&&e.key==='Enter'&&!e.nativeEvent.isComposing)submit()}} placeholder={startRound?'输入新问题，全员独立作答后汇总…':op==='add'?'任务标题，最多 180 字':r.paused?'发送后继续协作…':to?'对 '+name(to)+' 说…':r.empty?'输入首条任务，发送后开始…':r.each?'群聊补充，不自动汇总…':'对大家说…'}/>
 
-          <Btn className="round" k="send" size={21} title={op==='add'?'确认添加任务':'发送消息'} disabled={(!!waiting||reading||!msg.trim())} onClick={()=>submit()}/>
+          <Btn className="round" k="send" size={21} title={op==='add'?'确认添加任务':'发送消息'} disabled={!!waiting||reading||(!msg.trim()&&!(op==="say"&&files.length))} onClick={()=>submit()}/>
         </div>
       </div>
     </div>
@@ -280,14 +367,14 @@ function Room({r,catalog,enter,act,waiting,newGroup,now,showDialog,drafts}){
         <span className="grow cut">{r.each?'独立作答':'分工做'} · {r.review.leader?name(r.review.leader)+' 汇总':'自动选汇总人'}</span>
         <span className="blue">汇总设置</span><I k="right" size={13}/>
       </button>}
-      {!!replies.length&&<button className="chip on go-recent-recap" onClick={()=>showDialog({kind:'review',question,replies})}>汇总最近的 {replies.length} 条回复</button>}
-      {awaiting&&!r.paused&&<button className="chip on" disabled={!!waiting||!!doing.length} onClick={()=>send('retryReview',{round:r.round,confirm:true})}>{doing.length?'等待汇总':'重新发起汇总'}</button>}
+      {!!replies.length&&!running&&<button className="chip on go-recent-recap" onClick={()=>showDialog({kind:'review',question,replies})}>{latest?.extra&&latest.source.question===question.id?'重新汇总':'汇总最近的'} {replies.length} 条回复</button>}
+      {awaiting&&!r.paused&&!running&&<button className="chip on" disabled={!!waiting||!!doing.length} onClick={()=>send('retryReview',{round:r.round,confirm:true})}>{doing.length?'等待汇总':'重新发起汇总'}</button>}
       <button className="go-members lift go-roster scroll" aria-label="群成员" onClick={()=>showDialog({kind:'room',r})}>{r.members.map(m=>{
         const a=catalog.find(a=>a.id===m.agent)
         const text=m.host?'对方设备':(m.live?'':m.previous?'上次 · ':'预设 · ')+modelText(a,m.selection||a?.defaults)
         return <span className="row" key={m.id} title={name(m.agent)+' · '+text}><A id={m.agent} size={19}/><span className="cut">{name(m.agent)}</span><small className="cut grow">{text}</small><I k="right" size={13}/></span>
       })}</button>
-      <TaskBoard {...{r,send,busy:waiting,openTask,setTask,setTarget,collapsed,toggle:()=>collapse(!collapsed),onAdd:()=>setTarget('','add')}}/>
+      <TaskBoard {...{r,send,details,now,busy:waiting,openTask,setTask,setTarget,collapsed,toggle:()=>collapse(!collapsed),onAdd:()=>setTarget('','add')}}/>
     </div>
   </div>
 }
@@ -427,6 +514,7 @@ function Panel({exit,openSession}){
     go(id);setPage('hive');dialog(null);if(window.innerWidth<=810)foldUp(true)
     if(id)mark(v=>({...v,[id]:Date.now()}))
   }
+  useEffect(()=>{if(room?.updated)mark(v=>v[room.id]>=room.updated?v:{...v,[room.id]:room.updated})},[room?.id,room?.updated])
   function navigate(k){enter(null);setPage(k)}
 
   function newGroup(lead,solo=false){showDialog({kind:'new',lead,solo})}
@@ -439,7 +527,7 @@ function Panel({exit,openSession}){
     try{
       const response=await request(op,fields)
       if(token!==rev.current)return
-      if(op==='file'){download(response.file);return true}
+      if(op==='file'){dialog({kind:'file',file:response.file});return true}
       show(response);setNow(Date.now())
       if(response.selected){enter(response.selected)}
       if(polling)warn(v=>v.startsWith('连接中断')?'':v)
@@ -448,11 +536,12 @@ function Panel({exit,openSession}){
     finally{if(polling)reading.current=false;else{writing.current=false;setBusy('')}}
   }
   useEffect(()=>{act('state')},[])
-  const interval=data?.catalog.some(a=>a.checking)?900:room&&!room.paused&&!room.done?700:3000
+  const interval=data?.catalog.some(a=>a.checking)?900:rooms.some(busy)||room?.reviews.some(x=>x.state==='doing')?700:3000
   useEffect(()=>{const id=setInterval(()=>{if(!document.hidden)act('state')},interval);return ()=>clearInterval(id)},[interval])
   useEffect(()=>{
     function key(e){
       if(e.isComposing||init||!data)return
+      if(e.key==='Escape'&&document.querySelector('.gohive .go-recipient [aria-expanded=true]'))return
       if(e.key==='Escape'&&room){e.stopPropagation();enter(null)}
       if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();e.stopPropagation();showDialog({kind:'search'})}
     }
@@ -463,7 +552,7 @@ function Panel({exit,openSession}){
   const catalog=data?.catalog||[]
   const props={net:data?.network,catalog,rooms,enter,act,showDialog,newGroup,now,waiting}
   const agent=init&&(catalog.find(a=>a.id===init.agent)||catalog.find(a=>!a.remote&&aid(a.id)===aid(init.agent)))
-  const title=init&&({new:init.solo?'单独对话':'拉一个群',settings:'蜂巢设置',agent:name(init.agent),search:'搜索对话',review:init.question?'汇总回复':'汇总设置',activity:'处理详情',room:init.r?.title})[init.kind]
+  const title=init&&({new:init.solo?'单独对话':'拉一个群',settings:'蜂巢设置',agent:name(init.agent),search:'搜索对话',review:init.question?'汇总回复':'汇总设置',activity:'处理详情',second:'请其他成员复核',file:init.file?.name,room:init.r?.title})[init.kind]
   return <div className="gohive" data-palette={theme}>
     <style>{css}</style>
     <div className="go-titlebar row">
@@ -480,8 +569,11 @@ function Panel({exit,openSession}){
     {error&&!init&&<div role="alert" className="go-error">{error}<button className="chip" onClick={()=>{warn('');act('state')}}>刷新</button></div>}
     {init&&<Dialog key={init.kind} {...{title,close,waiting}}>
       {init.kind==='review'&&room&&<ReviewDialog r={room} {...{init,act,waiting,error,close}}/>}
-      {init.kind==='activity'&&room&&<Activity r={room} initial={init.member} preview={member=>request('preview',{room:room.id,member})} openSession={openSession}/>}
+      {init.kind==='file'&&<FilePreview file={init.file}/>}
+      {init.kind==='second'&&room&&<SecondLook r={room} nav={init} close={close}/>}
+      {init.kind==='activity'&&room&&<Activity r={room} nav={init} now={now} close={close} openFile={fields=>act('file',{...fields,room:room.id})} initial={init.member} preview={member=>request('preview',{room:room.id,member})} openSession={openSession}/>}
       {init.kind==='search'&&<Search {...props}/>}
+      {init.kind==='activity'&&error&&<p role="alert">{error}</p>}
       {init.kind==='new'&&data&&<NewRoom {...{init,data,act,waiting,error}}/>}
 
 

@@ -34,14 +34,21 @@ function connect(points,groups,r){
   return ''
 }
 export function layout(w,h,devices){
-  const r=Math.min(devices.length>2?Math.max(10,Math.min(w,h)/(6*Math.sqrt(devices.length))):Infinity,clamp(22,Math.min(w/15.2,h/10),50),Math.max(12,Math.min(w/8,h/15)))
+  w=Math.max(140,w);h=Math.max(110,h)
+  const capacity=Math.max(1,...devices.map(d=>d.cells.length))
+  const pattern=comb.slice()
+  for(let radius=2;pattern.length<capacity;radius++){
+    for(let q=-radius;q<=radius;q++)for(let t=-radius;t<=radius;t++)
+      if(Math.max(Math.abs(q),Math.abs(t),Math.abs(q+t))===radius&&!pattern.some(([a,b])=>a===q&&b===t))pattern.push([q,t])
+  }
+  const r=Math.min(capacity>10?Math.min(w,h-34)/(3*Math.sqrt(capacity)):Infinity,devices.length>2?Math.max(10,Math.min(w,h)/(6*Math.sqrt(devices.length))):Infinity,clamp(22,Math.min(w/15.2,h/10),50),Math.max(12,Math.min(w/8,h/15)))
   const dx=Math.sqrt(3)*r,dy=r*1.5,all=[]
   for(let j=-1;j<=h/dy+1;j++)for(let i=-1;i<=w/dx+1;i++)all.push({x:(i+Math.abs(j%2)*.5)*dx,y:j*dy})
   const taken=[]
   const groups=devices.map((dev,i)=>{
     const angle=2*Math.PI*i/devices.length
     const [a,b]=positions[devices.length-1]?.[i]||[.5+.48*Math.cos(angle),.5+.48*Math.sin(angle)]
-    const offsets=comb.slice(0,dev.cells.length).map(([q,t])=>({x:dx*(q+t/2),y:dy*t}))
+    const offsets=pattern.slice(0,dev.cells.length).map(([q,t])=>({x:dx*(q+t/2),y:dy*t}))
     const avg=k=>offsets.reduce((s,p)=>s+p[k],0)/offsets.length
     const tx=(.5+(a-.5)*.62)*w-avg('x'),ty=(.5+(b-.5)*.62)*h-avg('y')
     const dist=p=>Math.hypot(p.x-tx,p.y-ty)

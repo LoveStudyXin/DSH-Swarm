@@ -5,7 +5,9 @@ import {layout} from '../geometry.js'
 const now=2000000000000
 const catalog=Array.from({length:6},(_,i)=>({id:'a'+i,installed:true,host:i?'other':undefined}))
 const ref=[{id:'r',events:[{by:'codex',time:now-50}],tasks:[{id:'t',result:'answer'}],members:[],
- history:[{time:now-45,id:'t',change:{state:'doing'}},{time:now-5,id:'t',change:{state:'done'}}]}]
+ history:[{time:now-50,id:'a',at:[1,'a'],add:{id:'t',title:'T'}},
+ {time:now-45,id:'b',at:[2,'a'],task:'t',on:'a',change:{state:'doing'}},
+ {time:now-5,id:'c',at:[3,'a'],task:'t',on:'b',change:{state:'done',result:'answer'}}]}]
 test('空蜂巢只有本机和已安装工具',()=>{
  const mac=scene([],catalog.slice(0,1))
  assert.equal(mac.length,1)

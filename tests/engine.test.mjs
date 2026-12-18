@@ -88,8 +88,10 @@ test('真实读写临时附件，模拟模型，检查单聊、权限、任务�
     assert.equal(group.network.enabled,false)
     const dir=(await readdir(fake.dataRoot)).find(name=>name.startsWith('蜂巢附件-'))
     assert.equal(await readFile(join(fake.dataRoot,dir,'1-测试.txt'),'utf8'),'附件内容')
-    const post=await send('say',{room,text:'读附件',files})
-    const file=post.rooms[0].events.find(e=>e.attachments?.length)?.attachments[0]
+    assert.ok(group.rooms[0].events.some(e=>e.start&&e.attachments?.length))
+    const post=await send('say',{room,text:'',files})
+    assert.ok(post.rooms[0].events.some(e=>e.message==='请查看附件。'&&e.attachments?.length))
+    const file=post.rooms[0].events.findLast(e=>e.attachments?.length)?.attachments[0]
     assert.ok(file?.id)
     assert.equal((await send('file',{room,file:file.id})).file.data,files[0].data)
     await assert.rejects(send('file',{room,file:'unknown'}))

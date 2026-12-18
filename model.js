@@ -1,3 +1,4 @@
+import {RoomLog} from './vendor/agent-host/lib/hive/room.js'
 export const aid=id=>{
   const key=id?.split('@')[0]
   return key?.replace(/^acp:(dsh|agy|pi|workbuddy)$/,'$1')
@@ -11,26 +12,27 @@ export const ago=(t,now=Date.now())=>{
   return m<1?'刚刚':m<60?m+' 分钟前':m<1440?Math.floor(m/60)+' 小时前':new Date(t).toLocaleDateString('zh-CN')
 }
 export const pending=r=>r.tasks.some(t=>t.state==='need')||r.members.some(m=>m.waiting||m.asks.length)
-export const busy=r=>!r.paused&&r.members.some(m=>m.busy)
-export const visibleEvents=r=>r.events.filter(e=>!e.added&&!e.hidden)
-export const activity=rooms=>rooms.flatMap(r=>visibleEvents(r).map(e=>({...e,room:r.id}))).sort((a,b)=>b.time-a.time)
+export const busy=r=>!r.paused&&(r.members.some(m=>m.busy)||r.reviews?.some(x=>x.state==='doing'))
+export const visibleEvents=r=>{
+  const settled=new Set(r.events.filter(e=>e.state==='done').map(e=>e.task))
+  return r.events.filter(e=>!e.added&&!e.hidden&&!(e.state==='doing'&&settled.has(e.task)))
+}
+export const activity=rooms=>rooms.flatMap(r=>visibleEvents(r).map(e=>({...e,room:r.id,roomTitle:rooms.length>1?r.title:null}))).sort((a,b)=>b.time-a.time)
 export const holding=(r,id)=>r.tasks.find(t=>aid(t.who)===aid(id)&&['doing','need'].includes(t.state))
 export function rewind(rooms,head){
   if(!head)return rooms
   return rooms.flatMap(r=>{
     const events=r.events.filter(e=>e.time<=head)
     if(!events.length)return []
-    const hist=(r.history||[]).filter(h=>h.time<=head)
-    const tasks=r.tasks.flatMap(t=>{
-      const rows=hist.filter(h=>h.id===t.id)
-      if(!rows.length)return []
-      const item={id:t.id,title:t.title,steps:t.steps,state:'open',step:0}
-      for(const h of rows)Object.assign(item,h.change,{time:h.time})
-      if(item.state==='done')Object.assign(item,{result:t.result,files:t.files})
-      return [item]
-    })
-    const members=r.members.map(m=>({...m,asks:[],doing:undefined,waiting:tasks.some(t=>t.who===m.id&&t.state==='need'),busy:tasks.some(t=>t.who===m.id&&t.state==='doing')}))
-    return [{...r,tasks,events,members,done:false,paused:false,updated:Math.max(events.at(-1).time,hist.at(-1)?.time||0)}]
+    const history=(r.history||[]).filter(h=>h.time<=head)
+    const log=new RoomLog('replay')
+    for(const record of history)log.know(record)
+    const submissions=new Map(events.filter(e=>e.submission).map(e=>[e.id,e.submission]))
+    const tasks=[...log.currentBoard().values()].map(t=>({...t,result:submissions.get(t.rev)??t.result,who:t.who||t.for,state:t.failed?'failed':t.state}))
+    const members=r.members.map(m=>({id:m.id,agent:m.agent,device:m.device,host:m.host,asks:[],
+      waiting:tasks.some(t=>t.who===m.id&&t.state==='need'),busy:!log.paused&&tasks.some(t=>t.who===m.id&&t.state==='doing')}))
+    return [{id:r.id,title:r.title,each:r.each,tasks,events,members,done:!!history.at(-1)?.finished,paused:log.paused,
+      failed:tasks.filter(t=>t.state==='failed').length,updated:Math.max(events.at(-1).time,history.at(-1)?.time||0)}]
   })
 }
 export const scene=(rooms,catalog)=>{
@@ -43,7 +45,7 @@ export const scene=(rooms,catalog)=>{
     const group=groups.get(key)
     const all=people.filter(m=>(m.host||'local')===key&&aid(m.agent)===aid(a.id))
     const active=all.filter(m=>m.busy||m.waiting)
-    group.cells.push({...active[0]||all[0]||{id:a.id,agent:a.id},catalogId:a.id})
+    for(const m of active.length?active:[all[0]||{id:a.id,agent:a.id}])group.cells.push({...m,catalogId:a.id})
   }
   return [...groups.values()]
 }

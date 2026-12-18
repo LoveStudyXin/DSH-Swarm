@@ -1,3 +1,4 @@
+import {reviewRows} from './board.js'
 import {hiveBackends} from './adapters.js'
 export {hiveBackends}
 import {devices} from './network.js'
@@ -85,14 +86,16 @@ export function roomState(rooms,answered){
       if(r.trouble)problems.set(r.by,r.trouble)
       if(r.change?.state==='done'&&r.change.result&&problems.get(r.by)===r.change.result)failed.add(r.task)
       if(r.change?.state&&r.change.state!=='done')failed.delete(r.task)
-      if(r.add)history.push({time:r.time,id:r.add.id,change:{state:'open',step:0}})
-      if(r.change&&r.task){
-        const {who,state,step}=r.change
-        history.push({time:r.time,id:r.task,change:{who,state:failed.has(r.task)?'failed':state,step}})
-      }
+      if(r.open||r.start||r.paused!=null||r.add||r.change||r.finished)history.push({
+        id:r.id,time:r.time,at:r.at,by:r.by,open:r.open?{each:r.open.each}:undefined,
+        start:r.start,say:r.start?true:undefined,paused:r.paused,finished:r.finished,task:r.task,on:r.on,
+        add:r.add?{id:r.add.id,title:r.add.title,for:r.add.for,steps:r.add.steps,needs:r.add.needs}:undefined,
+        change:r.change?{...Object.fromEntries(['state','who','step','steps'].filter(k=>k in r.change).map(k=>[k,r.change[k]])),failed:failed.has(r.task)}:undefined
+      })
       let kind='',message='',by=r.by
       if(r.say){kind='say';message=r.say;if(r.start)round++}
-      else if(r.recapRequest){kind='note';message='请 '+r.to[0]+' 汇总选中的 '+r.recapRequest.replies.length+' 条回复'}
+      else if(r.recapRequest){kind='note';by=r.to[0];message='收到追加汇总请求 · '+r.recapRequest.replies.length+' 条回复'}
+      else if(r.afresh){kind='note';message='原会话未恢复，已在新会话继续'}
       else if(r.trouble){kind='error';message=cleanAgentDiagnostic(String(r.trouble))}
       else if(r.paused!=null){kind='note';message=r.paused?'已暂停全群':'已继续'}
       else if(r.finished){kind='note';message='完成汇总'}
@@ -109,24 +112,27 @@ export function roomState(rooms,answered){
           else message=({doing:'认领了',done:'完成了',open:'放回了',need:'需要确认'})[r.change.state]+'「'+t.title+'」'
         }
       }
-      if(kind)events.push({id:r.id,by,time:r.time,kind,round,start:!!r.start,summary:!!(r.synthesis||r.recap||oldSummaries.has(r.id)),recap:r.recap,submission:r.change?.state==='done'&&!failed.has(r.task)?r.change.result:undefined,message:String(message).slice(0,25000),to:r.to,task:r.task,added:!!r.add,attachments:r.files?.map(({id,name,size})=>({id,name,size})),files:r.change?.made?.map(f=>f.path),state:failed.has(r.task)?'failed':r.change?.state})
+      if(kind)events.push({id:r.id,by,time:r.time,kind,round,start:!!r.start,summary:!!(r.synthesis||r.recap||oldSummaries.has(r.id)),recap:r.recap,submission:r.change?.state==='done'&&!failed.has(r.task)?r.change.result:undefined,message:String(message).slice(0,25000),to:r.to,task:r.task,added:!!r.add,attachments:r.files?.map(({id,name,size,mediaType,host})=>({id,name,size,mediaType,away:!!host&&host!==rooms.self})),files:r.change?.made?.map(f=>f.path),paused:r.paused,ask:r.kind==='ask',state:failed.has(r.task)?'failed':r.change?.state})
     }
     const latest=records.at(-1)
     const members=Array.from(log.seats().values(),seat=>{
       const remote=!!seat.node&&seat.node!==rooms.self
       const s=remote?rooms.others?.describe('room/'+id+'/'+seat.id+'@'+seat.node):sessions.find(x=>x.room===id&&x.seat===seat.id)
-      const doing=s?.doing
+      const doing=s?.doing,still=s?.busy&&s.still
       const trace=!remote&&s?.key?sessionTrace(feed(rooms,'s/'+s.key)):[]
       const sessionId=!remote&&s?.key?.startsWith(seat.agent+'/')?s.key.slice(seat.agent.length+1):undefined
-      return {sessionId,trace,id:seat.id,agent:seat.agent,host:remote?seat.node:null,device:remote?rooms.others?.nameOf(seat.node):undefined,offline:remote&&(!s||!!s.out),mode:s?.mode||seat.mode,doing:doing?cleanAgentDiagnostic(String(doing.title||doing.name||'')).slice(0,90):undefined,busy:Boolean(s?.busy),waiting:Boolean(s?.waiting),asks:(s?.asks||[]).filter(a=>!answered?.has(a)).map(a=>askView(rooms,s,a))}
+      return {sessionId,trace,id:seat.id,agent:seat.agent,host:remote?seat.node:null,device:remote?rooms.others?.nameOf(seat.node):undefined,offline:remote&&(!s||!!s.out),mode:s?.mode||seat.mode,doing:still?Math.max(1,Math.floor((Date.now()-still)/60000))+' 分钟没动静':doing?cleanAgentDiagnostic(String(doing.title||doing.name||'')).slice(0,90):undefined,busy:Boolean(s?.busy),waiting:Boolean(s?.waiting),asks:(s?.asks||[]).filter(a=>!answered?.has(a)).map(a=>askView(rooms,s,a))}
     })
     const checked=records.findLastIndex(r=>r.finished||r.add||r.change||r.say||r.trouble)
     const final=records.findLastIndex(r=>r.finished)
     const completed=final>lastStart&&final>records.findLastIndex(r=>r.add||r.change)&&records[final].finished===current.size&&[...current.values()].every(t=>t.state==='done')
     const currentTasks=tasks.filter(t=>current.has(t.id))
-    return {id,round,completed,review:log.review,title:log.about.title,empty:!!log.about.project&&!records.some(r=>r.say||r.add),each:!!log.about.each,paused:log.paused,done:!!records[checked]?.finished,failed:currentTasks.filter(t=>failed.has(t.id)).length,
+    const reviews=reviewRows(records,rooms.reviewing?.(id))
+    const projectTask=({id,title,state,who,step,steps,result,question,options,for:to,details,time,made,needs,since,rev})=>({
+      id,title,state:failed.has(id)?'failed':state,who:who||to,step,steps,result,question,options,details,time,needs,since,rev,files:made?.map(f=>f.path)})
+    return {id,created:records[0]?.time,reviews,round,completed,review:log.review,title:log.about.title,empty:!!log.about.project&&!records.some(r=>r.say||r.add),each:!!log.about.each,paused:log.paused,done:!!records[checked]?.finished,failed:currentTasks.filter(t=>failed.has(t.id)).length,
       updated:latest?.time||0,folder:log.about.cwd,
-      members,history:history.slice(-1000),events:events.slice(-250),tasks:currentTasks.map(({id,title,state,who,step,steps,result,question,options,for:to,details,time,made})=>({id,title,state:failed.has(id)?'failed':state,who:who||to,step,steps,result,question,options,details,time,files:made?.map(f=>f.path)}))}
+      members,history,events,tasks:currentTasks.map(projectTask),past:tasks.filter(t=>!current.has(t.id)).map(({id,rev,made})=>({id,rev,files:made?.map(f=>f.path)}))}
   }).sort((a,b)=>b.updated-a.updated)
 }
 export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:root,appVersion:'2.1.0',load:()=>hiveBackends(root)}),work=join(homedir(),'DSH-蜂巢')}={}){
@@ -151,6 +157,8 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
   async function start(){
     await mkdir(root,{recursive:true,mode:0o700})
     hub=makeHub()
+    // Keep the unconfigured upstream host at 4k. Swarm stores longer desktop submissions.
+    hub.rooms.messageLimit=24000
     await Promise.all([detect(),hub.rooms.ready])
     choices=localChoices(root,hub)
     hub.rooms.localChoices=choices
@@ -198,7 +206,7 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
       const files=decodeAttachments(b.files||[])
       const cwd=await folderFor(work,b)
       const inputs=await addInputs(cwd,files)
-      selected=await hub.rooms.open({review,title,empty:b.empty===true,selections,text:goal+inputs,cwd,agents,modes,each:b.each===true&&agents.length>1,first:b.each===true?[]:agents.filter(id=>Array.isArray(b.first)&&b.first.length?b.first.includes(id):id===agents[0])})
+      selected=await hub.rooms.open({attachments:files,review,title,empty:b.empty===true,selections,text:goal+inputs,cwd,agents,modes,each:b.each===true&&agents.length>1,first:b.each===true?[]:agents.filter(id=>Array.isArray(b.first)&&b.first.length?b.first.includes(id):id===agents[0])})
     }else if(op!=='state'){
       const current=roomState(hub.rooms).find(x=>x.id===room)
       if(!current)throw Error('找不到这个本机群组')
@@ -224,9 +232,10 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
         hub.rooms.retryReview(room)
       }else if(op==='round'){
         if(!current.each||!current.completed||b.to||b.round!==current.round||current.members.some(m=>m.busy||m.waiting||m.asks.length||m.offline))throw Error('请等上轮结束并检查成员状态')
-        const msg=text(b.text)
-        const note=await addInputs(current.folder,decodeAttachments(b.files||[]))
-        hub.rooms.nextRound(room,msg+note)
+        const msg=b.files?.length&&!(b.text||'').trim()?'请查看附件。':text(b.text)
+        const attachments=decodeAttachments(b.files||[])
+        const note=await addInputs(current.folder,attachments)
+        await hub.rooms.nextRound(room,msg+note,attachments)
       }else if(op==='recap'){
         if(b.confirm!==true||!Array.isArray(b.replies)||!current.members.some(m=>m.id===b.leader&&!m.host&&!m.busy&&!m.waiting))throw Error('请确认本机汇总人及回复')
         if(b.replies.some(id=>!current.events.some(e=>e.id===id&&e.kind==='say'&&!e.summary&&e.by!=='you')))throw Error('请重新选择回复')
@@ -249,7 +258,7 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
         await hub.rooms.setSeatMode({room,seat:m.id,mode:b.mode})
       }else if(op==='file'){
         if(b.file)return {file:await hub.rooms.file({room,id:b.file})}
-        const t=current.tasks.find(t=>t.id===b.task)
+        const t=[...current.tasks,...current.past].find(t=>t.id===b.task)
         if(!current.folder||!t?.files?.includes(b.path)||!b.path||isAbsolute(b.path))throw Error('仅支持群工作目录内的产物')
         const base=await realpath(current.folder)
         const child=relative(base,await realpath(resolve(base,b.path)))
@@ -257,10 +266,10 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
         return {file:await hub.rooms.made({room,task:b.task,path:b.path})}
       }
       else if(op==='say'){
-        const msg=text(b.text)
+        const msg=Array.isArray(b.files)&&b.files.length&&!(b.text||'').trim()?'请查看附件。':text(b.text)
         if(current.empty&&!b.to){
           const note=await addInputs(current.folder,decodeAttachments(b.files||[]))
-          await hub.rooms.say({room,text:msg+note})
+          await hub.rooms.say({room,text:msg+note,files:b.files||[]})
         }else await hub.rooms.say({room,text:msg,to:b.to||undefined,files:b.files||[]})
       }
       else if(op==='add')await hub.rooms.add({room,title:text(b.text,180),to:b.to||undefined})

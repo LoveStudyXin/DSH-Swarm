@@ -130,7 +130,7 @@ export function Summary({r,act}){
     {need.map(t=><p key={t.id}>等你决定 · {t.question||t.title}</p>)}
     {done.map(t=><details key={t.id} className="go-receipt"><summary>{name(t.who)} · 查看提交内容</summary><Markdown text={t.result||t.title}/></details>)}
     {r.tasks.filter(t=>!t.who&&t.state==='open').map(t=><p key={t.id}>待认领 · {t.title}</p>)}
-    {files.map(f=><button className="chip" key={f.id} onClick={()=>act('file',{room:r.id,file:f.id})}>下载 {f.name}</button>)}
+    {files.map(f=><button className="chip" key={f.id} disabled={f.away} onClick={()=>act('file',{room:r.id,file:f.id})}>查看 {f.name}</button>)}
   </div>
 }
 const levels={off:'关闭',enabled:'模型默认',minimal:'最小',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高',ultra:'超高',persistent:'持续'}
