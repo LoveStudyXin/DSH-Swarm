@@ -1,7 +1,9 @@
+import {Markdown} from './markdown.jsx'
+import {ReviewFields,ReviewDialog,Activity} from './review.jsx'
 import * as React from 'react'
 import {modelText,ModelPicker,Defaults,Summary,Mode,Member,Assign,Files,Network,download,modeTitle} from './controls.jsx'
 import css from './panel.css'
-import {aid,name,initialMembers,clock,ago,sample,rewind,pending,busy,activity,visibleEvents,holding,scene} from './model.js'
+import {aid,name,initialMembers,clock,ago,rewind,pending,busy,activity,visibleEvents,holding,scene} from './model.js'
 import {layout} from './geometry.js'
 const {useEffect,useLayoutEffect,useMemo,useRef,useState}=React
 const paths={
@@ -10,7 +12,7 @@ const paths={
   device:'M4 16V5h16v11M2 17h20v2H2zm8-9h4',
   agent:'M2 10h5v5H2zm13-7h6v6h-6zm0 12h6v6h-6zM7 12h4m4-6h-4v12h4',
   user:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M16 11a4 4 0 1 1-8 0 4 4 0 1 1 8 0M5 19q7-8 14 0',
-  panel:'M3 4h18v16H3zm14 0v16',search:'M17 17l4 4M19 11a8 8 0 1 1-16 0 8 8 0 1 1 16 0',
+  panel:'M3 4h18v16H3zm5 0v16',search:'M17 17l4 4M19 11a8 8 0 1 1-16 0 8 8 0 1 1 16 0',
   plus:'M4 12h16M12 4v16',back:'M20 12H4m7-7-7 7 7 7',cross:'M6 6l12 12m0-12L6 18',
   settings:'M10 2h4l1 3 3 1 2-1 2 4-2 2v3l2 2-2 3-3-1-2 1-1 3h-4l-1-3-3-1-2 1-2-3 2-2v-3L2 9l2-4 3 1 2-1zM16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
   edit:'M12 4H4v16h16v-8M10 14l1-4 8-8 3 3-8 8z',down:'m5 9 7 7 7-7',right:'m9 5 7 7-7 7',up:'m5 15 7-7 7 7',send:'M12 20V4m-7 7 7-7 7 7',stop:'M6 6h12v12H6z',
@@ -111,9 +113,9 @@ function Honey({devices,rows,allEvents,rooms,enter,now,head,setHead,newGroup}){
     </div>}
   </div>
 }
-function Overview({rooms,catalog,example,enter,newGroup,now,simulate}){
+function Overview({rooms,catalog,enter,newGroup,now}){
   const [head,setHead]=useState(0)
-  const at=rewind(rooms,head),rows=activity(at),devices=scene(at,catalog,example)
+  const at=rewind(rooms,head),rows=activity(at),devices=scene(at,catalog)
   const cells=devices.flatMap(d=>d.cells).filter(c=>c.agent!=='you')
   const count=cells.filter(c=>c.busy).length
   return <div className="go-overview">
@@ -132,7 +134,7 @@ function Overview({rooms,catalog,example,enter,newGroup,now,simulate}){
         })}
         {!at.length&&<div className="go-empty">{head?'这个时间还没有群':'还没有群'}</div>}
         <button className="go-add" onClick={()=>newGroup()}><I k="plus" size={20}/>拉一个群</button>
-        {!example&&!rooms.length&&<button className="go-trial" onClick={()=>simulate(false)}>查看日报示例（模拟）</button>}
+
       </div>
     </section>
     <Honey {...{devices,rooms:at,rows,enter,now,head,setHead,newGroup,allEvents:activity(rooms)}}/>
@@ -165,11 +167,11 @@ function TaskBoard({r,send,busy,openTask,setTask,setTarget,onAdd,collapsed,toggl
           </button>
           {(openTask===t.id||t.state==='need')&&<div className="go-taskbody">
             {!!t.steps?.length&&<StepList t={t}/>}
-            {!!(t.result||t.details)&&<div className="pre">{t.result||t.details}</div>}
-            {!!t.files?.length&&<div className="pre small">{r.demo?t.files.join('\n'):t.files.map(path=><button className="chip" key={path} disabled={!!busy} onClick={()=>send('file',{task:t.id,path})}>下载 {path}</button>)}</div>}
-            {t.state==='need'&&(r.demo?<span>{t.question} <small>（示例）</small></span>:<Answer q={t.question} options={t.options} busy={!!busy} send={body=>send('answer',{...body,task:t.id})}/>)}
-            {!r.demo&&!finished&&t.state!=='failed'&&<Assign {...{r,t,send,busy}}/>}
-            {!r.demo&&t.who&&<button className="chip on" onClick={()=>setTarget(t.who)}>补一句给 {name(t.who)}</button>}
+            {!!(t.result||t.details)&&<Markdown text={t.result||t.details}/>}
+            {!!t.files?.length&&<div className="pre small">{t.files.map(path=><button className="chip" key={path} disabled={!!busy} onClick={()=>send('file',{task:t.id,path})}>下载 {path}</button>)}</div>}
+            {t.state==='need'&&(<Answer q={t.question} options={t.options} busy={!!busy} send={body=>send('answer',{...body,task:t.id})}/>)}
+            {!finished&&t.state!=='failed'&&<Assign {...{r,t,send,busy}}/>}
+            {t.who&&<button className="chip on" onClick={()=>setTarget(t.who)}>补一句给 {name(t.who)}</button>}
             {!t.who&&!t.details&&<small>等待成员认领</small>}
           </div>}
         </div>
@@ -179,78 +181,111 @@ function TaskBoard({r,send,busy,openTask,setTask,setTarget,onAdd,collapsed,toggl
     </>}
   </div>
 }
-function Speech({e,r,now,pick,send,catalog}){
+function repliesAfter(events,question){
+  const replies=[]
+  for(const a of events.slice(events.indexOf(question)+1)){
+    if(a.by==='you'&&a.kind==='say')break
+    if(a.kind==='say'&&!a.summary&&a.to?.includes('you'))replies.push(a)
+  }
+  return replies
+}
+function Speech({e,r,now,pick,send,catalog,showDialog}){
+  const long=!e.summary&&e.message.length>600
+  const [expanded,expand]=useState(false)
   const member=r.members.find(m=>m.id===e.by)
   const stamp=e.selection&&modelText(catalog.find(a=>a.id===member?.agent),e.selection,true)
-  const [more,expand]=useState(false)
-  const to=[].concat(e.to||[]).filter(v=>v!=='you'),mine=e.by==='you',long=e.message.length>140
+  const to=[].concat(e.to||[]).filter(v=>v!=='you'),mine=e.by==='you'
+  const replies=mine&&e.kind==='say'&&!to.length&&r.members.length>1?repliesAfter(r.events,e):[]
   if(e.kind==='note')return <div className="go-note">
-    <button disabled={!e.task} onClick={()=>pick(e.task)}><A id={e.by} size={17}/>{name(e.by)} {e.message}{stamp&&<small> · {stamp}</small>}
-      {e.state==='done'&&<><span> · {ago(e.time,now)}</span><strong>{r.events.filter(a=>a.state==='done'&&a.time<e.time).length}→{r.events.filter(a=>a.state==='done'&&a.time<=e.time).length}/{r.tasks.length}</strong></>}
+    <button disabled={!r.tasks.some(t=>t.id===e.task)} onClick={()=>pick(e.task)}><A id={e.by} size={17}/>{name(e.by)} {e.message}{stamp&&<small> · {stamp}</small>}
+      {e.state==='done'&&<span> · {ago(e.time,now)}</span>}
     </button>
+    {e.submission&&<details className="go-receipt"><summary>查看提交内容</summary><Markdown text={e.submission}/></details>}
     {!!e.files?.length&&<div className="row wrap">{e.files.slice(0,3).map((f,i)=><button className="chip" key={i} title={f} onClick={()=>pick(e.task)}><I k="file" size={13}/>{f.split('/').pop()}</button>)}{e.files.length>3&&<button className="chip" onClick={()=>pick(e.task)}>+{e.files.length-3}</button>}</div>}
   </div>
-  return <div className={'go-speech'+(mine?' mine':'')}>
-    {!mine&&<div className="row"><A id={e.by} size={19}/><b>{name(e.by)}</b>{stamp&&<small className="go-modelstamp cut" title={stamp}>{stamp}</small>}<small>{r.members.find(m=>m.id===e.by)?.device||r.device||'本机'} · {ago(e.time,now)}</small></div>}
-    <div className={'go-bubble pre'+(e.kind==='error'?' error':'')}>{e.quote&&<div className="go-quote cut">{e.quote}</div>}
+  return <div className={'go-speech'+(mine?' mine':'')+(e.summary?' synthesis':'')}>
+    {e.start&&r.each&&<small>第 {e.round} 轮 · 独立作答</small>}
+    {!mine&&<div className="row">{e.summary&&<b className="blue">{e.recap?'所选回复汇总':r.each?'第 '+e.round+' 轮汇总':'任务汇总'}</b>}<button className="row go-speaker" title="查看成员会话" onClick={()=>showDialog({kind:'activity',member:e.by})}><A id={e.by} size={19}/><b>{name(e.by)}</b></button>{stamp&&<small className="go-modelstamp cut" title={stamp}>{stamp}</small>}<small>{r.members.find(m=>m.id===e.by)?.device||r.device||'本机'} · {ago(e.time,now)}</small></div>}
+    <div className={'go-bubble'+(e.kind==='error'?' error':'')}>{e.quote&&<div className="go-quote cut">{e.quote}</div>}
       {to.map(id=><span key={id} className="mention">@ <A id={id} size={16}/> {name(id)}</span>)}
-      {long&&!more?e.message.split('\n')[0].slice(0,130)+(e.message.split('\n')[0].length>130?'…':''):e.message}
+      <Markdown text={long&&!expanded?e.message.split('\n')[0].slice(0,148):e.message}/>
+      {long&&<button className="go-original" aria-expanded={expanded} onClick={()=>expand(!expanded)}>{expanded?'收起':'看原文 · '+e.message.length+' 字'}<I k={expanded?'up':'down'} size={12}/></button>}
+      {e.message.includes('(cut here:')&&<small className="line">原记录已截断，缺失部分无法从群记录恢复。</small>}
       {e.attachments?.map(f=><button key={f.id} className="chip" onClick={()=>send('file',{file:f.id})}>下载 {f.name}</button>)}
-      {long&&<button className="go-original" onClick={()=>expand(!more)}>{more?'收起':'看原文 · '+e.message.length+' 字'} <I k={more?'up':'down'} size={12}/></button>}
+      {!!replies.length&&<button className="go-original" onClick={()=>showDialog({kind:'review',question:e,replies})}>汇总回复 · {replies.length} 条 <I k="right" size={13}/></button>}
     </div>
   </div>
 }
-function Room({r,catalog,enter,act,waiting,newGroup,now,simulate,showDialog,drafts}){
+function Room({r,catalog,enter,act,waiting,newGroup,now,showDialog,drafts}){
   const [to,target]=useState(''),[op,mode]=useState('say'),[msg,type]=useState(drafts.current[r.id]||''),[openTask,setTask]=useState(null),[collapsed,collapse]=useState(false),[popup,pop]=useState(false),[expanded,expand]=useState(false)
   const [files,set]=useState([]),[reading,loading]=useState(false)
+  const [nextRound,setRound]=useState(false)
+  const startRound=nextRound&&!to&&op==='say'&&r.each&&r.completed
   const log=useRef(),follow=useRef(true),input=useRef()
   const events=visibleEvents(r).filter(e=>!e.direct&&(!e.state||e.state!=='need'))
   const doing=r.members.filter(m=>m.busy)
+  const question=r.events.findLast(e=>e.kind==='say'&&e.by==='you')
+  const replies=question&&!question.to?.length&&!question.start&&r.members.length>1?repliesAfter(r.events,question):[]
+  const awaiting=!r.completed&&r.tasks.length>0&&r.tasks.every(t=>['done','failed'].includes(t.state))
   const pick=id=>{collapse(false);setTask(id)}
   const send=(op,body={})=>act(op,{room:r.id,...body})
   useLayoutEffect(()=>{if(follow.current&&log.current)log.current.scrollTop=log.current.scrollHeight},[events.at(-1)?.id,doing.length])
   function setTarget(id='',kind='say'){
-    if(r.demo){showDialog({kind:'try',each:r.each});return}
-    mode(kind);target(id);pop(false);input.current?.focus()
+
+    setRound(false);mode(kind);target(id);pop(false);input.current?.focus()
   }
   const go=()=>enter(null)
   const update=s=>{type(s);drafts.current[r.id]=s}
   async function submit(){
-    if(!msg.trim()||waiting||r.demo||reading)return
-    if(await send(op,{text:msg,to,files:op==='say'?files:undefined})){if(op==='say')set([]);update('');mode('say');target('');follow.current=true;if(log.current)log.current.scrollTop=log.current.scrollHeight}
+    if(!msg.trim()||waiting||reading)return
+    if(await send(startRound?'round':op,{text:msg,to,round:r.round,files:op==='say'?files:undefined})){if(op==='say')set([]);update('');setRound(false);mode('say');target('');follow.current=true;if(log.current)log.current.scrollTop=log.current.scrollHeight}
   }
   return <div className="go-room">
     <div className="go-chat">
       <header className="row"><Btn className="round lift" k="back" size={22} title="返回蜂巢" onClick={go}/>
-        <button className="go-name lift" onClick={()=>showDialog({kind:'room',r})}><b className="cut">{r.title}</b><small className="cut">{r.members.length} 个 Agent 和你 · {r.device||(r.demo?'日报演示':r.members.some(m=>m.host)?'跨设备':'本机')}</small></button>
+        <button className="go-name lift" onClick={()=>showDialog({kind:'room',r})}><b className="cut">{r.title}</b><small className="cut">{r.members.length} 个 Agent 和你 · {r.device||(r.members.some(m=>m.host)?'跨设备':'本机')}</small></button>
+        <span className="grow"/>
+        <button className="chip go-process" onClick={()=>showDialog({kind:'activity'})}>处理详情</button>
       </header>
       <div className="go-log scroll grow" ref={log} onScroll={e=>{const x=e.currentTarget;follow.current=x.scrollHeight-x.clientHeight-x.scrollTop<65}}>
         {r.empty&&<div className="go-blank"><I k="chat" size={26}/><b>等待首条任务</b><small>项目已创建。发送消息后，成员才会开始{r.each?'独立作答':'协作'}。</small></div>}
-        {events.map(e=><Speech key={e.id} {...{e,r,now,pick,send,catalog}}/>)}
+        {events.map(e=><Speech key={e.id} {...{e,r,now,pick,send,catalog,showDialog}}/>)}
       </div>
       <div className="go-dock">
         {!!doing.length&&!r.paused&&<div className="row">
           <div className="lift grow go-doing">{doing.slice(0,expanded?doing.length:1).map((m,i)=><button className="row full" key={m.id} onClick={()=>expand(!expanded)}><A id={m.agent} size={19}/><b>{name(m.agent)}</b><span className="grow cut">{m.doing||holding(r,m.id)?.title||'工作中'}</span>{!i&&doing.length>1&&!expanded?'+'+(doing.length-1):''}<I k={expanded?'down':'up'}/></button>)}</div>
-          <Btn k="stop" className="round lift" title={r.demo?'演示说明':'全部暂停'} disabled={!!waiting} onClick={()=>r.demo?showDialog({kind:'try'}):send('stop')}/>
+          <Btn k="stop" className="round lift" title={'全部暂停'} disabled={!!waiting} onClick={()=>send('stop')}/>
         </div>}
-        {r.demo&&!r.sample&&<div className="row go-replay"><small className="grow">固定演示 · 不调用模型</small><button className="chip" onClick={()=>simulate(r.each)}>重新演示</button><button className="chip on" onClick={()=>simulate(!r.each)}>{r.each?'分工做':'各想各的'}</button></div>}
+
         {popup&&<div className="go-menu lift">{['',...r.members.map(m=>m.id)].map(id=><button className="row" key={id} onClick={()=>setTarget(id,op)}>{id&&<A id={id}/>}{id?name(id):'大家'}</button>)}</div>}
-        {!r.demo&&op==="say"&&<Files {...{files,set,loading}} disabled={!!waiting||reading}/>}
+        {op==="say"&&<div className="row wrap go-tools">
+          {r.each&&!r.empty&&!to&&<div className="row go-switch">
+            <button aria-pressed={!startRound} onClick={()=>setRound(false)}>群聊</button>
+            <button aria-pressed={startRound} disabled={!r.completed||!!doing.length} title={r.completed?'全员重新独立作答并汇总':'等待本轮汇总完成'} onClick={()=>setRound(true)}>新一轮</button>
+          </div>}
+          <Files {...{files,set,loading}} disabled={!!waiting||reading}/>
+        </div>}
         <div className="go-compose row lift">
-          {r.demo?<button className="grow go-placeholder" onClick={()=>showDialog({kind:'try',each:r.each})}>{r.sample?'对大家说…':'新建真实群…'}</button>:<>
+
             <button className="go-to" aria-label="选择收件人" onClick={()=>pop(!popup)}>@{name(to)}</button>
             {op==='add'&&<button className="chip on" onClick={()=>mode('say')}>加任务 ×</button>}
-            <textarea disabled={!!waiting} ref={input} rows={1} value={msg} onChange={e=>update(e.target.value)} onKeyDown={e=>{if((e.metaKey||e.ctrlKey)&&e.key==='Enter'&&!e.nativeEvent.isComposing)submit()}} placeholder={op==='add'?'任务标题，最多 180 字':r.paused?'发送后继续协作…':to?'对 '+name(to)+' 说…':r.empty?'输入首条任务，发送后开始…':'对大家说…'}/>
-          </>}
-          <Btn className="round" k="send" size={21} title={r.demo?'演示说明':op==='add'?'确认添加任务':'发送消息'} disabled={!r.demo&&(!!waiting||reading||!msg.trim())} onClick={()=>r.demo?showDialog({kind:'try',each:r.each}):submit()}/>
+            <textarea disabled={!!waiting} ref={input} rows={1} value={msg} onChange={e=>update(e.target.value)} onKeyDown={e=>{if((e.metaKey||e.ctrlKey)&&e.key==='Enter'&&!e.nativeEvent.isComposing)submit()}} placeholder={startRound?'输入新问题，全员独立作答后汇总…':op==='add'?'任务标题，最多 180 字':r.paused?'发送后继续协作…':to?'对 '+name(to)+' 说…':r.empty?'输入首条任务，发送后开始…':r.each?'群聊补充，不自动汇总…':'对大家说…'}/>
+
+          <Btn className="round" k="send" size={21} title={op==='add'?'确认添加任务':'发送消息'} disabled={(!!waiting||reading||!msg.trim())} onClick={()=>submit()}/>
         </div>
       </div>
     </div>
-    <div className="go-boardcol">
-      <button className={'go-members lift'+(r.demo?'':' go-roster scroll')} aria-label="群成员" onClick={()=>showDialog({kind:'room',r})}>{r.members.map(m=>{
+    <div className="go-boardcol scroll">
+      {r.members.length>1&&<button className="go-review row full glass" onClick={()=>showDialog({kind:'review'})}>
+        <span className="grow cut">{r.each?'独立作答':'分工做'} · {r.review.leader?name(r.review.leader)+' 汇总':'自动选汇总人'}</span>
+        <span className="blue">汇总设置</span><I k="right" size={13}/>
+      </button>}
+      {!!replies.length&&<button className="chip on go-recent-recap" onClick={()=>showDialog({kind:'review',question,replies})}>汇总最近的 {replies.length} 条回复</button>}
+      {awaiting&&!r.paused&&<button className="chip on" disabled={!!waiting||!!doing.length} onClick={()=>send('retryReview',{round:r.round,confirm:true})}>{doing.length?'等待汇总':'重新发起汇总'}</button>}
+      <button className="go-members lift go-roster scroll" aria-label="群成员" onClick={()=>showDialog({kind:'room',r})}>{r.members.map(m=>{
         const a=catalog.find(a=>a.id===m.agent)
         const text=m.host?'对方设备':(m.live?'':m.previous?'上次 · ':'预设 · ')+modelText(a,m.selection||a?.defaults)
-        return r.demo?<A key={m.id} id={m.agent} size={29}/>:<span className="row" key={m.id} title={name(m.agent)+' · '+text}><A id={m.agent} size={19}/><span className="cut">{name(m.agent)}</span><small className="cut grow">{text}</small><I k="right" size={13}/></span>
+        return <span className="row" key={m.id} title={name(m.agent)+' · '+text}><A id={m.agent} size={19}/><span className="cut">{name(m.agent)}</span><small className="cut grow">{text}</small><I k="right" size={13}/></span>
       })}</button>
       <TaskBoard {...{r,send,busy:waiting,openTask,setTask,setTarget,collapsed,toggle:()=>collapse(!collapsed),onAdd:()=>setTarget('','add')}}/>
     </div>
@@ -280,7 +315,7 @@ function Diagram({each}){
   </svg>
 }
 const auth=a=>a?.remote?'已连接':!a?.installed?'未安装':a.auth==='unavailable'?'连接失败':!a.ready?'需要登录':a.auth==='ok'?'已用账号登录':'已检测到'
-function NewRoom({init,data,act,waiting,simulate,error}){
+function NewRoom({init,data,act,waiting,error}){
   const [project,rename]=useState(''),[selections,pick]=useState({})
   const [each,how]=useState(!!init.each),[goal,edit]=useState(''),[confirm,review]=useState(false)
   const all=data.catalog,ready=all.filter(a=>a.ready).map(a=>a.id)
@@ -288,6 +323,7 @@ function NewRoom({init,data,act,waiting,simulate,error}){
   const local=all.filter(a=>a.ready&&!a.remote).map(a=>a.id)
   const leadId=ready.find(id=>id===init.lead)||local.find(x=>aid(x)===aid(init.lead))||local[0]
   const [ids,setIds]=useState(()=>initialMembers(local,leadId,init.solo))
+  const [reviewer,configure]=useState({leader:'',focus:''})
   const [first,lead]=useState([leadId].filter(Boolean))
   const tool=id=>all.find(a=>a.id===id)
   const title=id=>name(id)+(tool(id)?.on?' · '+tool(id).on:'')
@@ -296,6 +332,7 @@ function NewRoom({init,data,act,waiting,simulate,error}){
   function toggle(id){
     const next=ids.includes(id)?ids.filter(x=>x!==id):[...ids,id]
     setIds(next)
+    if(!next.includes(reviewer.leader))configure({...reviewer,leader:''})
     const kept=first.filter(x=>next.includes(x))
     lead(kept.length?kept:next.slice(0,1))
   }
@@ -306,6 +343,7 @@ function NewRoom({init,data,act,waiting,simulate,error}){
   useLayoutEffect(()=>{top.current.closest('dialog').scrollTop=0},[confirm])
   return <div className="go-form" ref={top}>
     {confirm?<><h3>{empty?'确认创建空项目':'确认运行任务'}</h3>{project.trim()&&<b className="pre">{project.trim()}</b>}
+      {!init.solo&&<small>汇总人 · {reviewer.leader?title(reviewer.leader):'自动选择首位在线成员'}{reviewer.focus&&' · '+reviewer.focus}</small>}
       {empty?<p>只保存项目和成员设置。不会发送消息或派发任务。</p>:<div className="glass pre go-confirm">{goal}</div>}
       <div className="row wrap">{ordered.map(id=><span className="chip" key={id}><A id={id}/>{title(id)} {tool(id)?.remote?'':modelText(tool(id),choice(id))} · {tool(id)?.remote?'对方设备权限':modeTitle(access(id))}</span>)}{init.solo?'单独对话':each?'各想各的':'分工做'}</div>
       {!empty&&<p>任务会发给所选工具，可能多轮调用模型并消耗各自的额度。成员按各自权限使用本机工具。工作目录不限制它们访问其他文件。</p>}
@@ -313,7 +351,7 @@ function NewRoom({init,data,act,waiting,simulate,error}){
       {files.length>0&&<div className="go-inset">将复制到工作目录并供成员读取 · {files.map(f=>f.name).join('、')}</div>}
       <div className="go-inset">{folder.trim()||data.work+' / 任务-…'}</div>
       <div className="row"><button className="chip" onClick={()=>review(false)} disabled={!!waiting}>返回修改</button><span className="grow"/>
-        <button className="go-action" disabled={!eligible} onClick={()=>act('create',{each,agents:ordered,first,title:project.trim(),empty,selections,goal,confirm:true,files,modes,solo:!!init.solo,folder:folder.trim(),folderConfirm:!!folder.trim()})}>{waiting?'处理中…':empty?'只创建项目':'确认并开始'}</button></div>
+        <button className="go-action" disabled={!eligible} onClick={()=>act('create',{...reviewer,each,agents:ordered,first,title:project.trim(),empty,selections,goal,confirm:true,files,modes,solo:!!init.solo,folder:folder.trim(),folderConfirm:!!folder.trim()})}>{waiting?'处理中…':empty?'只创建项目':'确认并开始'}</button></div>
     </>:<>
       <h3>项目名称 <small>只填名称即可创建空项目</small></h3>
       <input className="go-path" aria-label="项目名称" value={project} onChange={e=>rename(e.target.value)} maxLength={120} placeholder="例如，季度复盘"/>
@@ -326,6 +364,7 @@ function NewRoom({init,data,act,waiting,simulate,error}){
       {ids.length>0&&<><h3>成员设置 <small>仅用于本项目</small></h3><div className="go-choices">{ids.map(id=><div className="go-choicecard glass" key={id}><div className="row"><A id={id} size={22}/><span className="grow cut">{title(id)}</span>{tool(id)?.remote?<small>对方设备权限</small>:<Mode id={id} modes={tool(id)?.modes} value={access(id)} change={v=>permit({...modes,[id]:v})}/>}</div>
         {tool(id)&&!tool(id).remote&&<ModelPicker agent={tool(id)} value={choice(id)} change={v=>pick({...selections,[id]:v})} disabled={!!waiting}/>}</div>)}</div></>}
       {!init.solo&&!each&&ids.length>0&&<><h3>由谁开头</h3><div className="row wrap">{ids.map(id=><button className="chip" key={id} aria-pressed={first.includes(id)} onClick={()=>lead(first.includes(id)?first.length>1?first.filter(x=>x!==id):[id]:[id,...first])}><A id={id}/>{title(id)}</button>)}</div></>}
+      {!init.solo&&ids.length>1&&<ReviewFields members={ordered.map(id=>({id,label:title(id)}))} value={reviewer} set={configure}/>}
       <h3>在哪个文件夹</h3><input className="go-path" value={folder} onChange={e=>path(e.target.value)} aria-label="工作目录" placeholder="留空在 ~/DSH-蜂巢 下新建，或填绝对路径"/>
       <div className="row go-bottom"><small>{ids.length>8?'最多选择 8 位成员':!ids.some(id=>local.includes(id))?'请至少选择一位本机成员':empty?files.length?'附件需要首条任务':'不启动任务':'下一步核对任务与成员'}</small><span className="grow"/><button className="go-action" onClick={()=>review(true)} disabled={!eligible}>下一步</button></div>
     </>}
@@ -339,48 +378,48 @@ function Search({rooms,enter,now}){
     <div className="go-results">{rooms.filter(r=>!word||[r.title,...r.tasks.map(t=>t.title),...r.events.map(e=>e.message)].join(' ').toLowerCase().includes(word)).map(r=><button className="row full" key={r.id} onClick={()=>enter(r.id)}><I k="chat"/><b className="grow cut">{r.title}</b><small>{ago(r.updated,now)}</small></button>)}</div>
     <small className="go-none">没有匹配的对话</small></>
 }
-function Extras({page,net,catalog,example,act,waiting,showDialog,rooms,enter,now,newGroup}){
+function Extras({page,net,catalog,act,waiting,showDialog,rooms,enter,now,newGroup}){
   if(page==='chat')return <div className="go-extra scroll"><h1>对话</h1><div className="glass"><Search {...{rooms,enter,now}}/></div><button className="go-add" onClick={()=>newGroup()}><I k="plus"/>拉一个群</button></div>
-  if(page==='device'&&!example)return <Network {...{net,act,waiting}}/>
-  if(page==='device')return <div className="go-extra scroll"><h1>设备</h1><small>{example?'示例场景 · 两台模拟设备':'本机 · 本机模式'}</small><div className="glass">
-    <b>{example?'示例设备':'当前设备'}</b>{(example?['这台电脑','公司电脑']:['本机']).map(label=><div key={label} className="row go-info"><I k="device" size={22}/><div className="grow">{label}<small className="line">{example?'仅演示':'本机设备'}</small></div><i className="dot good"/></div>)}</div><p>示例页面无法配对。切到「本机」后打开「设备」管理连接。</p></div>
+  if(page==='device')return <Network {...{net,act,waiting}}/>
+
+
   return <div className="go-extra scroll"><h1>Agent</h1><div className="row"><span className="grow">当前蜂巢 · {catalog.filter(a=>a.ready).length} 个可用</span><button className="chip" disabled={!!waiting} onClick={()=>act('refresh')}><I k="refresh" size={14}/>{waiting?'检测中…':'重新检测'}</button></div><div className="glass">
     {catalog.map(a=><button className="row go-info full" key={a.id} onClick={()=>showDialog({kind:'agent',agent:a.id})}><A id={a.id} size={30}/><div className="grow">{a.id==='claude'?'Claude Code':name(a.id)}<small className="line">{a.on||a.version} · {auth(a)}</small></div>{a.ready&&<span className="go-modelstamp cut" title={modelText(a)}>{a.checking?'检测中…':a.modelError||modelText(a)}</span>}<i className={'dot '+(a.ready?'good':'')}/><I k="right"/></button>)}
     </div><small className="line">Agent 在各自所在设备上运行，使用各自的账号和额度。标为「已检测到」的工具会在运行时验证账号。首次使用请点「重新检测」读取模型列表。</small></div>
 }
-function Sidebar({page,net,navigate,rooms,example,selected,enter,showDialog,newGroup,read,catalog}){
+function Sidebar({page,net,navigate,rooms,selected,enter,showDialog,newGroup,read,catalog}){
   const [filter,set]=useState(0)
   const shown=rooms.filter(r=>[true,busy(r),pending(r),(read[r.id]||0)<r.updated][filter])
   const labels={chat:'对话',hive:'蜂巢',device:'设备',agent:'Agent'}
   const count=1+(net?.devices||[]).filter(d=>d.online).length
-  const rows=example?['dsh','claude','codex','agy']:catalog.filter(x=>x.installed).map(x=>x.id)
+  const rows=catalog.filter(x=>x.installed).map(x=>x.id)
   return <aside className="go-side">
-    <nav>{Object.entries(labels).map(([k,v])=><button className={'row full '+(page===k?'selected':'')} key={k} onClick={()=>navigate(k)}><I k={k} size={18}/><span className="grow">{v}</span><small>{k==='hive'?rooms.filter(pending).length||'':k==='device'?(example?2:count):''}</small></button>)}</nav>
+    <nav>{Object.entries(labels).map(([k,v])=><button className={'row full '+(page===k?'selected':'')} key={k} onClick={()=>navigate(k)}><I k={k} size={18}/><span className="grow">{v}</span><small>{k==='hive'?rooms.filter(pending).length||'':k==='device'?count:''}</small></button>)}</nav>
     <div className="go-tools row wrap">{rows.map((id,i)=><button key={id} className={'chip '+(i===0?'ink':'')} onClick={()=>showDialog({kind:'agent',agent:id})}><A id={id} size={15} plain/>{id==='claude'?'Claude Code':name(id)}{catalog.find(a=>a.id===id)?.on?' · '+catalog.find(a=>a.id===id).on:''}</button>)}</div>
-    <div className="row go-recent"><b className="grow">最近</b><Btn k="dots" title="协作演示" onClick={()=>showDialog({kind:'try'})}/><Btn k="edit" title="新建群" onClick={()=>newGroup()}/></div>
+    <div className="row go-recent"><b className="grow">最近</b><Btn k="edit" title="新建群" onClick={()=>newGroup()}/></div>
     <div className="row go-filters">{['全部','运行中','待确认','未读'].map((title,i)=><button key={i} className={'chip '+(filter===i?'ink':'')} onClick={()=>set(i)}>{title}</button>)}</div>
     <div className="scroll grow">{[['今天',0,1],['昨天',1,2],['更早',2,Infinity]].map(([title,a,b])=>{
       const rows=shown.filter(r=>{const age=Math.floor((new Date().setHours(24,0,0,0)-r.updated)/86400000);return age>=a&&age<b})
-      return rows.length?<div key={title}><small className="line">{title}</small>{rows.map(r=><button className={'row full go-recentrow '+((selected===r.id||(!selected&&page==='hive'&&r.id===shown[0].id))?'selected':'')} key={r.id} onClick={()=>enter(r.id)}><span className="grow cut">{r.sample&&r.id==='sample-login'?'修复登录重复提交':r.title}</span>{(read[r.id]||0)<r.updated&&<i className="dot"/>}</button>)}</div>:null
+      return rows.length?<div key={title}><small className="line">{title}</small>{rows.map(r=><button className={'row full go-recentrow '+((selected===r.id||(!selected&&page==='hive'&&r.id===shown[0].id))?'selected':'')} key={r.id} onClick={()=>enter(r.id)}><span className="grow cut">{r.title}</span>{(read[r.id]||0)<r.updated&&<i className="dot"/>}</button>)}</div>:null
     })}{!shown.length&&<small className="line">暂无对话</small>}</div>
-    <div className="row go-foot"><i className="dot good"/><div className="grow">{example?'书房电脑':'本机'}<small className="line">{example?'2 台设备 · 示例':count+' 台设备在线'}</small></div><Btn k="settings" title="蜂巢设置" onClick={()=>showDialog({kind:'settings'})}/></div>
+    <div className="row go-foot"><i className="dot good"/><div className="grow">本机<small className="line">{count+' 台设备在线'}</small></div><Btn k="settings" title="蜂巢设置" onClick={()=>showDialog({kind:'settings'})}/></div>
   </aside>
 }
 async function request(op,fields){
   const nonce=globalThis.crypto?.randomUUID?.()||Date.now()+'-'+Math.random().toString(16).slice(2)
   const res=await fetch('/local-hive/v1',{method:'POST',headers:{'Content-Type':'application/json','X-Local-Hive':'1'},body:JSON.stringify({op,nonce,...fields}),signal:AbortSignal.timeout(48000)})
   const result=await res.json().catch(()=>{throw Error('未连接到蜂巢服务（'+res.status+'）')})
-  if(!res.ok||(!result.catalog&&!result.file))throw Error(result.error||'无法读取本机状态')
+  if(!res.ok||(!result.catalog&&!result.file&&!result.preview))throw Error(result.error||'无法读取本机状态')
   return result
 }
 
-function Panel({exit}){
+function Panel({exit,openSession}){
   const [data,show]=useState(),[selected,go]=useState(null),[waiting,setBusy]=useState(''),[error,warn]=useState(''),[init,dialog]=useState(null)
-  const [page,setPage]=useState('hive'),[fold,foldUp]=useState(()=>window.innerWidth<=810),[example,exampleOn]=useState(false),[theme,setTheme]=useState(()=>localStorage.getItem('hive.palette')||'auto')
+  const [page,setPage]=useState('hive'),[fold,foldUp]=useState(()=>window.innerWidth<=810),[theme,setTheme]=useState(()=>localStorage.getItem('hive.palette')||'auto')
   const [now,setNow]=useState(Date.now),[read,mark]=useState({})
   const writing=useRef(false),reading=useRef(false),rev=useRef(0),drafts=useRef({})
-  const samples=useMemo(()=>sample(Date.now()),[])
-  const rooms=example?[...samples,...(data?.rooms||[]).filter(r=>r.demo)]:(data?.rooms||[]).filter(r=>!r.demo)
+
+  const rooms=data?.rooms||[]
   const room=rooms.find(r=>r.id===selected)
   const showDialog=d=>{if(!writing.current){warn('');dialog(d)}}
   const close=()=>showDialog(null)
@@ -389,7 +428,7 @@ function Panel({exit}){
     if(id)mark(v=>({...v,[id]:Date.now()}))
   }
   function navigate(k){enter(null);setPage(k)}
-  function source(v){exampleOn(v);enter(null)}
+
   function newGroup(lead,solo=false){showDialog({kind:'new',lead,solo})}
   async function act(op,fields){
     const polling=op==='state'
@@ -402,14 +441,14 @@ function Panel({exit}){
       if(token!==rev.current)return
       if(op==='file'){download(response.file);return true}
       show(response);setNow(Date.now())
-      if(response.selected){source(op==='demo');enter(response.selected)}
+      if(response.selected){enter(response.selected)}
       if(polling)warn(v=>v.startsWith('连接中断')?'':v)
       return true
     }catch(e){if(token===rev.current)warn((polling?'连接中断 · ':'')+e.message)}
     finally{if(polling)reading.current=false;else{writing.current=false;setBusy('')}}
   }
   useEffect(()=>{act('state')},[])
-  const interval=data?.catalog.some(a=>a.checking)?900:room&&!room.sample&&!room.paused&&!room.done?700:3000
+  const interval=data?.catalog.some(a=>a.checking)?900:room&&!room.paused&&!room.done?700:3000
   useEffect(()=>{const id=setInterval(()=>{if(!document.hidden)act('state')},interval);return ()=>clearInterval(id)},[interval])
   useEffect(()=>{
     function key(e){
@@ -420,35 +459,37 @@ function Panel({exit}){
     window.addEventListener('keydown',key,true)
     return()=>window.removeEventListener('keydown',key,true)
   },[!!init,!!room,!!data])
-  const simulate=each=>act('demo',{each})
+
   const catalog=data?.catalog||[]
-  const props={net:data?.network,catalog,rooms,example,enter,act,showDialog,newGroup,now:example&&!room?.id?.startsWith('demo-')?samples[0].updated+60000:now,simulate,waiting}
+  const props={net:data?.network,catalog,rooms,enter,act,showDialog,newGroup,now,waiting}
   const agent=init&&(catalog.find(a=>a.id===init.agent)||catalog.find(a=>!a.remote&&aid(a.id)===aid(init.agent)))
-  const title=init&&({new:init.solo?'单独对话':'拉一个群',settings:'蜂巢设置',agent:name(init.agent),search:'搜索对话',room:init.r?.title,try:'体验蜂巢'})[init.kind]
+  const title=init&&({new:init.solo?'单独对话':'拉一个群',settings:'蜂巢设置',agent:name(init.agent),search:'搜索对话',review:init.question?'汇总回复':'汇总设置',activity:'处理详情',room:init.r?.title})[init.kind]
   return <div className="gohive" data-palette={theme}>
     <style>{css}</style>
     <div className="go-titlebar row">
-      <Btn k="panel" title={fold?'展开侧栏':'收起蜂巢侧栏'} onClick={()=>foldUp(!fold)}/>
+      <Btn className="go-fold" k="panel" size={20} aria-expanded={!fold} title={fold?'展开侧栏':'收起蜂巢侧栏'} onClick={()=>foldUp(!fold)}/>
       <button className="go-find row" onClick={()=>showDialog({kind:'search'})}><I k="search" size={16}/><span className="grow cut">搜索对话</span><small>⌘ K</small></button>
       <span className="grow"/>
-      <div className="go-toggle"><button aria-pressed={!!example} onClick={()=>source(true)}>示例</button><button aria-pressed={!example} onClick={()=>source(false)}>本机</button></div>
+
       <button className="row go-exit" onClick={exit} aria-label="返回 DSH"><I k="back" size={14}/>DSH</button>
     </div>
     {data?<div className={'go-surface '+(fold?'fold':'')}>
       {!fold&&<Sidebar {...props} {...{navigate,page,selected,read}}/>}
-      <main>{room?<Room key={room.id} r={room} {...props} drafts={drafts}/>:page==='hive'?<Overview key={String(example)} {...props}/>:<Extras {...props} page={page}/>}</main>
+      <main>{room?<Room key={room.id} r={room} {...props} drafts={drafts}/>:page==='hive'?<Overview {...props}/>:<Extras {...props} page={page}/>}</main>
     </div>:<div className="go-loader"><I k="hive" size={28}/>正在连接本机蜂巢…</div>}
     {error&&!init&&<div role="alert" className="go-error">{error}<button className="chip" onClick={()=>{warn('');act('state')}}>刷新</button></div>}
     {init&&<Dialog key={init.kind} {...{title,close,waiting}}>
+      {init.kind==='review'&&room&&<ReviewDialog r={room} {...{init,act,waiting,error,close}}/>}
+      {init.kind==='activity'&&room&&<Activity r={room} initial={init.member} preview={member=>request('preview',{room:room.id,member})} openSession={openSession}/>}
       {init.kind==='search'&&<Search {...props}/>}
-      {init.kind==='new'&&data&&<NewRoom {...{init,data,act,waiting,simulate,error}}/>}
-      {init.kind==='try'&&<><p>示例使用模拟成员，不会调用模型。选择日报案例回放，或用本机工具开始自己的任务。</p>
-        <div className="go-modes">{[false,true].map(each=><button key={String(each)} onClick={()=>simulate(each)} disabled={!!waiting}><Diagram each={each}/><b>{each?'各想各的':'分工做'}</b></button>)}</div>
-        <button className="go-add" onClick={()=>newGroup()}>＋ 拉一个本机群</button>{error&&<p className="error">{error}</p>}</>}
+      {init.kind==='new'&&data&&<NewRoom {...{init,data,act,waiting,error}}/>}
+
+
+
       {init.kind==='settings'&&<><h3>外观</h3><div className="row wrap">{['auto','light','dark'].map((k,i)=><button className="chip" aria-pressed={theme===k} key={k} onClick={()=>{setTheme(k);localStorage.setItem('hive.palette',k)}}>{['跟随系统','浅色','深色'][i]}</button>)}</div>
-        <p>DSH Swarm · 蜂巢 0.4.1 · DSH Go 2.1.0 协作内核。示例展示作者的模拟设备和任务，切换到本机可查看真实群。跨设备连接默认关闭，请在「本机 → 设备」管理。</p>
-        <button className="go-add" onClick={()=>showDialog({kind:'try'})}>体验两种协作方式</button></>}
-      {init.kind==='agent'&&<><div className="row"><A id={init.agent} size={48}/><div>{agent?(agent.on||'本机')+' · '+auth(agent):'仅示例中可用'}<small className="line">{agent?.version}</small></div></div>
+
+        </>}
+      {init.kind==='agent'&&<><div className="row"><A id={init.agent} size={48}/><div>{agent?(agent.on||'本机')+' · '+auth(agent):'未检测到工具'}<small className="line">{agent?.version}</small></div></div>
         <div className="go-results">{rooms.filter(r=>r.members.some(m=>aid(m.agent)===aid(init.agent))).map(r=><button key={r.id} className="row full" onClick={()=>enter(r.id)}><I k="chat"/>{r.title}</button>)}</div>
         {agent?.id==='acp:workbuddy'&&!agent.remote&&<p>使用腾讯 WorkBuddy Code CLI 的账号与额度。它与 WorkBuddy 桌面应用的登录状态可能不同。</p>}
         {agent?.id==='acp:workbuddy'&&agent.installed&&!agent.ready&&<>
@@ -462,16 +503,23 @@ function Panel({exit}){
         {agent?.ready&&!agent.remote&&agent.defaults&&<Defaults {...{agent,act,waiting,error}}/>}
         {agent?.ready&&!agent.remote&&<button className="go-add" onClick={()=>newGroup(agent.id,true)}>单独对话</button>}
         {agent?.ready&&<button className="go-add" onClick={()=>newGroup(agent.id)}>由 {name(init.agent)} 牵头建群</button>}</>}
-      {init.kind==='room'&&<><p>{init.r.demo?'示例 · 不调用真实模型':init.r.folder}</p>
+      {init.kind==='room'&&<><p>{init.r.folder}</p>
         <Summary r={room||init.r} act={act}/>
-        {(room||init.r).members.map(m=>init.r.demo?<button key={m.id} className="row full go-info" onClick={()=>showDialog({kind:'agent',agent:m.agent})}><A id={m.agent} size={28}/><b className="grow">{name(m.agent)}</b>{m.doing||'空闲'}<I k="right"/></button>:<Member {...{m,catalog}} key={m.id} busy={!!waiting} apply={v=>act('member',{room:init.r.id,member:m.id,model:v.model,effort:v.effort,confirm:true})} save={mode=>act('mode',{room:init.r.id,member:m.id,mode,confirm:true})}/>)}
+        {(room||init.r).members.map(m=><Member {...{m,catalog}} key={m.id} busy={!!waiting} apply={v=>act('member',{room:init.r.id,member:m.id,model:v.model,effort:v.effort,confirm:true})} save={mode=>act('mode',{room:init.r.id,member:m.id,mode,confirm:true})}/>)}
         {error&&<p role="alert" className="error">{error}</p>}
-        {init.r.demo?<button className="go-add" onClick={()=>newGroup()}>拉一个本机群</button>:<button className="go-add" disabled={!!waiting||(room||init.r).paused} onClick={()=>act('stop',{room:init.r.id}).then(ok=>{if(ok)close()})}>全部暂停</button>}</>}
+        {<button className="go-add" disabled={!!waiting||(room||init.r).paused} onClick={()=>act('stop',{room:init.r.id}).then(ok=>{if(ok)close()})}>全部暂停</button>}</>}
     </Dialog>}
   </div>
 }
 export const inject=['slots','layout']
 export function apply(ctx){
-  ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:'local-hive'},()=> <Panel exit={()=>ctx.layout.selectPanel(null)}/>))
+  const openSession=id=>{
+    const workspace=ctx.get?.('uiWorkspace')
+    const sessions=ctx.get?.('sessions')
+    if(!workspace?.openSession||!sessions?.list?.getSnapshot()?.byId?.[id])return false
+    workspace.openSession(id)
+    return true
+  }
+  ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:'local-hive'},()=> <Panel openSession={openSession} exit={()=>ctx.layout.selectPanel(null)}/>))
   ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({name:'sidebar.panellist',id:'local-hive',order:16,label:'蜂巢'},({size})=><I k="hive" size={size}/>))
 }

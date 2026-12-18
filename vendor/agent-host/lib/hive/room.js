@@ -59,6 +59,19 @@ export class RoomLog {
     return this.all().find(record => record.open)?.open;
   }
 
+  get review() {
+    return this.all().findLast(r => r.by === 'you' && r.review)?.review ?? {};
+  }
+
+  // Keep old tasks addressable for downloads, but never review them again in a new round.
+  currentBoard() {
+    if (!this.about?.each) return this.board();
+    const start = this.all().findLast(r => r.start && r.say);
+    if (!start) return this.board();
+    const ids = new Set(this.all().filter(r => r.add && before(start, r) < 0).map(r => r.add.id));
+    return new Map([...this.board()].filter(([id]) => ids.has(id)));
+  }
+
   get paused() {
     return this.all().findLast(record => record.paused !== undefined)?.paused ?? false;
   }

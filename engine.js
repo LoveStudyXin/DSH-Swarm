@@ -9,7 +9,7 @@ import {AgentHub} from './vendor/agent-host/lib/agents/hub.js'
 import {RoomLog} from './vendor/agent-host/lib/hive/room.js'
 import {cleanAgentDiagnostic} from './vendor/agent-host/lib/agents/diagnostics.js'
 import {localChoices,validate} from './choices.js'
-import {demo} from './demo.js'
+
 const allowed=['acp:dsh','codex','claude','acp:agy','acp:workbuddy','acp:pi']
 const text=(x,limit=10000)=>{
   if(typeof x!=='string'||!x.trim())throw Error('请先填写内容')
@@ -55,12 +55,31 @@ function askView(rooms,session,ask){
   }
   return {...ask,text:detail,options:ask.options.filter(safeOption)}
 }
-export function roomState(rooms,isDemo=false,answered){
+export function sessionTrace(rows){
+  const calls=new Map(),steps=[]
+  for(const e of rows){
+    if(e.type==='tool.call'){
+      const label=cleanAgentDiagnostic(String(e.name||'工具')).slice(0,100)
+      calls.set(e.callId,label)
+      steps.push('调用 · '+label)
+    }else if(e.type==='tool.result')steps.push((e.isError?'失败 · ':'返回 · ')+(calls.get(e.callId)||'工具'))
+    else if(e.type==='permission.request')steps.push('请求授权')
+    else if(e.type==='permission.settled')steps.push('授权已处理')
+    else if(e.type==='turn.start')steps.push('开始处理')
+    else if(e.type==='turn.end')steps.push('结束本次调用')
+  }
+  return steps.slice(-60)
+}
+const criteria=b=>b.focus?.trim()?text(b.focus,600):''
+export function roomState(rooms,answered){
   const {sessions,items}=status(rooms)
   return items.map(({room:id})=>{
     const log=new RoomLog('display')
     for(const r of feed(rooms,'t/'+id)) log.know(r)
-    const records=log.all(), tasks=[...log.board().values()]
+    const records=log.all(), tasks=[...log.board().values()], current=log.currentBoard()
+    const lastStart=records.findLastIndex(r=>r.say&&r.start)
+    const oldSummaries=new Set(records.flatMap((r,i)=>r.finished&&records[i-1]?.say&&records[i-1].by===r.by?[records[i-1].id]:[]))
+    let round=0
     const events=[],history=[],problems=new Map(),failed=new Set()
     for(const r of records){
       if(r.trouble)problems.set(r.by,r.trouble)
@@ -72,10 +91,11 @@ export function roomState(rooms,isDemo=false,answered){
         history.push({time:r.time,id:r.task,change:{who,state:failed.has(r.task)?'failed':state,step}})
       }
       let kind='',message='',by=r.by
-      if(r.say){kind='say';message=r.say}
+      if(r.say){kind='say';message=r.say;if(r.start)round++}
+      else if(r.recapRequest){kind='note';message='请 '+r.to[0]+' 汇总选中的 '+r.recapRequest.replies.length+' 条回复'}
       else if(r.trouble){kind='error';message=cleanAgentDiagnostic(String(r.trouble))}
       else if(r.paused!=null){kind='note';message=r.paused?'已暂停全群':'已继续'}
-      else if(r.finished){kind='note';message=failed.size?'汇总结束，部分成员未能提交':'全部任务已复核'}
+      else if(r.finished){kind='note';message='完成汇总'}
       else if(r.add&&!log.about.each){kind='note';message='添加了「'+r.add.title+'」'}
       else if(r.change?.state){
         const t=tasks.find(t=>t.id===r.task)
@@ -89,23 +109,28 @@ export function roomState(rooms,isDemo=false,answered){
           else message=({doing:'认领了',done:'完成了',open:'放回了',need:'需要确认'})[r.change.state]+'「'+t.title+'」'
         }
       }
-      if(kind)events.push({id:r.id,by,time:r.time,kind,message:String(message).slice(0,25000),to:r.to,task:r.task,added:!!r.add,attachments:r.files?.map(({id,name,size})=>({id,name,size})),files:r.change?.made?.map(f=>f.path),state:failed.has(r.task)?'failed':r.change?.state})
+      if(kind)events.push({id:r.id,by,time:r.time,kind,round,start:!!r.start,summary:!!(r.synthesis||r.recap||oldSummaries.has(r.id)),recap:r.recap,submission:r.change?.state==='done'&&!failed.has(r.task)?r.change.result:undefined,message:String(message).slice(0,25000),to:r.to,task:r.task,added:!!r.add,attachments:r.files?.map(({id,name,size})=>({id,name,size})),files:r.change?.made?.map(f=>f.path),state:failed.has(r.task)?'failed':r.change?.state})
     }
     const latest=records.at(-1)
     const members=Array.from(log.seats().values(),seat=>{
       const remote=!!seat.node&&seat.node!==rooms.self
       const s=remote?rooms.others?.describe('room/'+id+'/'+seat.id+'@'+seat.node):sessions.find(x=>x.room===id&&x.seat===seat.id)
       const doing=s?.doing
-      return {id:seat.id,agent:seat.agent,host:remote?seat.node:null,device:remote?rooms.others?.nameOf(seat.node):undefined,offline:remote&&(!s||!!s.out),mode:s?.mode||seat.mode,doing:doing?cleanAgentDiagnostic(String(doing.title||doing.name||'')).slice(0,90):undefined,busy:Boolean(s?.busy),waiting:Boolean(s?.waiting),asks:(s?.asks||[]).filter(a=>!answered?.has(a)).map(a=>askView(rooms,s,a))}
+      const trace=!remote&&s?.key?sessionTrace(feed(rooms,'s/'+s.key)):[]
+      const sessionId=!remote&&s?.key?.startsWith(seat.agent+'/')?s.key.slice(seat.agent.length+1):undefined
+      return {sessionId,trace,id:seat.id,agent:seat.agent,host:remote?seat.node:null,device:remote?rooms.others?.nameOf(seat.node):undefined,offline:remote&&(!s||!!s.out),mode:s?.mode||seat.mode,doing:doing?cleanAgentDiagnostic(String(doing.title||doing.name||'')).slice(0,90):undefined,busy:Boolean(s?.busy),waiting:Boolean(s?.waiting),asks:(s?.asks||[]).filter(a=>!answered?.has(a)).map(a=>askView(rooms,s,a))}
     })
     const checked=records.findLastIndex(r=>r.finished||r.add||r.change||r.say||r.trouble)
-    return {id:isDemo?'demo-'+id:id,title:log.about.title,empty:!!log.about.project&&!records.some(r=>r.say||r.add),each:!!log.about.each,paused:log.paused,done:!!records[checked]?.finished,failed:failed.size,
-      updated:latest?.time||0,demo:isDemo,folder:isDemo?'':log.about.cwd,
-      members,history:history.slice(-1000),events:events.slice(-250),tasks:tasks.map(({id,title,state,who,step,steps,result,question,options,for:to,details,time,made})=>({id,title,state:failed.has(id)?'failed':state,who:who||to,step,steps,result,question,options,details,time,files:made?.map(f=>f.path)}))}
+    const final=records.findLastIndex(r=>r.finished)
+    const completed=final>lastStart&&final>records.findLastIndex(r=>r.add||r.change)&&records[final].finished===current.size&&[...current.values()].every(t=>t.state==='done')
+    const currentTasks=tasks.filter(t=>current.has(t.id))
+    return {id,round,completed,review:log.review,title:log.about.title,empty:!!log.about.project&&!records.some(r=>r.say||r.add),each:!!log.about.each,paused:log.paused,done:!!records[checked]?.finished,failed:currentTasks.filter(t=>failed.has(t.id)).length,
+      updated:latest?.time||0,folder:log.about.cwd,
+      members,history:history.slice(-1000),events:events.slice(-250),tasks:currentTasks.map(({id,title,state,who,step,steps,result,question,options,for:to,details,time,made})=>({id,title,state:failed.has(id)?'failed':state,who:who||to,step,steps,result,question,options,details,time,files:made?.map(f=>f.path)}))}
   }).sort((a,b)=>b.updated-a.updated)
 }
-export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:root,appVersion:'2.1.0',load:()=>hiveBackends(root)}),speed=1,work=join(homedir(),'DSH-蜂巢')}={}){
-  let hub,ready,catalog=[],simulation,choices
+export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:root,appVersion:'2.1.0',load:()=>hiveBackends(root)}),work=join(homedir(),'DSH-蜂巢')}={}){
+  let hub,ready,catalog=[],choices
   const settings=(id,v,opts)=>{
     const val={model:v?.model?text(v.model,512):'',effort:v?.effort?text(v.effort,120):''}
     if(hub.selection&&choices.options(id).options)validate(opts||choices.options(id).options,val)
@@ -134,7 +159,7 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
   // Presence updates are debounced. Never replay a settled permission from
   // the same presence record. A subsequent question may reuse its id.
   const answered=new WeakSet()
-  const snapshot=()=>({work,catalog:available().map(a=>a.remote?a:{...a,...choices.options(a.id)}),network:net.state(),rooms:[...(simulation?roomState(simulation.rooms,true):[]),...roomState(hub.rooms,false,answered).map(r=>choices.decorate(r))]})
+  const snapshot=()=>({work,catalog:available().map(a=>a.remote?a:{...a,...choices.options(a.id)}),network:net.state(),rooms:roomState(hub.rooms,answered).map(r=>choices.decorate(r))})
   let queue=Promise.resolve()
   const seen=new Map()
   async function execute(b){
@@ -155,12 +180,7 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
       await hub.keepPeerDefaults({[id]:defaults})
       catalog=catalog.map(a=>a.id===id?{...a,defaults:{...defaults,mode:b.mode}}:a)
     }
-    else if(op==='demo'){
-      await simulation?.close()
-      simulation=undefined
-      simulation=await demo(b.each===true,speed)
-      selected='demo-'+simulation.id
-    }else if(op==='create'){
+    else if(op==='create'){
       const agents=b.agents,goal=b.empty===true?'':text(b.goal),choices=available()
       const title=b.title?.trim()?text(b.title,120):goal.split('\n')[0].slice(0,48)
       if(!title||b.empty===true&&(b.goal?.trim()||b.files?.length))throw Error('只建项目时请填写名称，首条任务和附件请在项目内发送')
@@ -173,15 +193,45 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
         if(id!=='acp:dsh')modes[id]=mode
         selections[id]=settings(id,b.selections?.[id]||choices.find(a=>a.id===id).defaults)
       }
+      if(b.leader&&!agents.includes(b.leader))throw Error('请选择群内汇总人')
+      const review={leader:b.leader||'',focus:criteria(b)}
       const files=decodeAttachments(b.files||[])
       const cwd=await folderFor(work,b)
       const inputs=await addInputs(cwd,files)
-      selected=await hub.rooms.open({title,empty:b.empty===true,selections,text:goal+inputs,cwd,agents,modes,each:b.each===true&&agents.length>1,first:b.each===true?[]:agents.filter(id=>Array.isArray(b.first)&&b.first.length?b.first.includes(id):id===agents[0])})
+      selected=await hub.rooms.open({review,title,empty:b.empty===true,selections,text:goal+inputs,cwd,agents,modes,each:b.each===true&&agents.length>1,first:b.each===true?[]:agents.filter(id=>Array.isArray(b.first)&&b.first.length?b.first.includes(id):id===agents[0])})
     }else if(op!=='state'){
       const current=roomState(hub.rooms).find(x=>x.id===room)
       if(!current)throw Error('找不到这个本机群组')
       if(b.to&&!current.members.some(m=>m.id===b.to))throw Error('群里没有这位成员')
-      if(op==='stop')await hub.rooms.stop({room})
+      if(op==='preview'){
+        const m=current.members.find(m=>m.id===b.member&&!m.host&&m.sessionId)
+        if(!m||!allowed.includes(m.agent))throw Error('此成员没有本机会话')
+        const session=status(hub.rooms).sessions.find(s=>s.room===room&&s.seat===m.id)
+        let rows=feed(hub.rooms,'s/'+session.key)
+        if(!rows.length){
+          const saved=await hub.preview(m.agent,m.sessionId,{cwd:current.folder,limit:120}).catch(()=>null)
+          rows=saved?.events||[]
+        }
+        const replies=rows.filter(e=>e.type==='assistant.message'&&e.parentCallId==null)
+          .map(e=>(e.blocks||[]).filter(b=>b.type==='text').map(b=>b.text).join('').slice(0,24000))
+          .filter(v=>v&&!/^pass$/i.test(v.trim())).slice(-12)
+        return {preview:{trace:sessionTrace(rows),replies}}
+      }else if(op==='review'){
+        if(b.confirm!==true||b.leader&&!current.members.some(m=>m.id===b.leader&&!m.offline))throw Error('请选择在线汇总人')
+        hub.rooms.configureReview(room,{leader:b.leader||'',focus:criteria(b)})
+      }else if(op==='retryReview'){
+        if(b.confirm!==true||b.round!==current.round||current.members.some(m=>m.busy||m.waiting))throw Error('请等成员空闲后再汇总')
+        hub.rooms.retryReview(room)
+      }else if(op==='round'){
+        if(!current.each||!current.completed||b.to||b.round!==current.round||current.members.some(m=>m.busy||m.waiting||m.asks.length||m.offline))throw Error('请等上轮结束并检查成员状态')
+        const msg=text(b.text)
+        const note=await addInputs(current.folder,decodeAttachments(b.files||[]))
+        hub.rooms.nextRound(room,msg+note)
+      }else if(op==='recap'){
+        if(b.confirm!==true||!Array.isArray(b.replies)||!current.members.some(m=>m.id===b.leader&&!m.host&&!m.busy&&!m.waiting))throw Error('请确认本机汇总人及回复')
+        if(b.replies.some(id=>!current.events.some(e=>e.id===id&&e.kind==='say'&&!e.summary&&e.by!=='you')))throw Error('请重新选择回复')
+        hub.rooms.recap(room,b.leader,b.question,b.replies,criteria(b))
+      }else if(op==='stop')await hub.rooms.stop({room})
       else if(op==='assign'&&b.to&&current.tasks.some(t=>t.id===b.task&&!['done','failed'].includes(t.state)))await hub.rooms.assign({room,task:b.task,to:b.to})
       else if(op==='member'){
         const m=choices.decorate(current).members.find(x=>x.id===b.member)
@@ -229,7 +279,7 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
     return {...snapshot(),selected}
   }
   return {request(body){
-    if(body.op==='state'||body.op==='refresh'||body.op==='file')return execute(body)
+    if(body.op==='state'||body.op==='preview'||body.op==='refresh'||body.op==='file')return execute(body)
     if(typeof body.nonce!=='string'||!/^[a-zA-Z0-9-]{12,80}$/.test(body.nonce))return Promise.reject(Error('请刷新后重试'))
     if(seen.has(body.nonce))return seen.get(body.nonce)
     const next=queue.then(()=>execute(body))
@@ -237,5 +287,5 @@ export function createEngine(root,{makeHub=()=>new AgentHub({peers:[],dataRoot:r
     seen.set(body.nonce,next)
     if(seen.size>16)seen.delete(seen.keys().next().value)
     return next
-  },async close(){await queue;await choices?.close();net.close();await simulation?.close();await hub?.dispose()}}
+  },async close(){await queue;await choices?.close();net.close();await hub?.dispose()}}
 }

@@ -1,5 +1,5 @@
 // Demo uses the upstream in-memory test driver. It has no model provider or network calls.
-import {stage,offered,idOf} from './vendor/tests/fixtures/room-stage.mjs'
+import {stage,offered,idOf} from '../vendor/tests/fixtures/room-stage.mjs'
 import {setTimeout as delay} from 'node:timers/promises'
 const names=['dsh','codex','claude']
 const tasks=['核对收入变化','拆解订单量','复核客单价']

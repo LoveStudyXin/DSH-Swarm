@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto'
 import {Readable} from 'node:stream'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {createEngine,roomState} from '../engine.js'
-import {demo} from '../demo.js'
+import {demo} from './driver.mjs'
 import {stage} from '../vendor/tests/fixtures/room-stage.mjs'
 import {route} from '../index.js'
 
@@ -12,7 +12,7 @@ for(const each of [true,false])test(each?'各想各的':'分工做',async t=>{
   const d=await demo(each,0)
   t.after(()=>d.close())
   let r
-  for(let i=0;i<120;i++){[r]=roomState(d.rooms,true);if(r.done)break;await sleep(10)}
+  for(let i=0;i<120;i++){[r]=roomState(d.rooms);if(r.done)break;await sleep(10)}
   assert.equal(r.done,true)
   assert.equal(r.each,each)
   assert.equal(r.tasks.length,3)
@@ -44,9 +44,7 @@ test('模拟成员走真实建群、暂停与继续接口，拦截未确认、�
   assert.equal((await send('stop',{room})).rooms[0].paused,true)
   assert.equal((await send('say',{room,text:'继续'})).rooms[0].paused,false)
   await fake.settle()
-  const s=await send('demo',{each:true})
-  assert.equal(s.rooms.length,2)
-  await assert.rejects(send('say',{room:s.selected,text:'测试'}))
+  await assert.rejects(send('demo',{each:true}))
   await sleep(100)
   await engine.close()
 })

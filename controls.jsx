@@ -1,3 +1,4 @@
+import {Markdown} from './markdown.jsx'
 import * as React from 'react'
 import QR from './vendor/qr/QRCode/index.js'
 import {name} from './model.js'
@@ -127,7 +128,7 @@ export function Summary({r,act}){
     <b>{r.paused?'暂停中':r.failed?'有成员未提交':r.done?'已复核':r.each?'各想各的':'分工做'}</b> · {lines.length} 条发言 · 完成 {done.length}/{r.tasks.length} 件
     {r.tasks.filter(t=>t.state==='failed').map(t=><p key={t.id} className="error">{name(t.who)} · {t.result}</p>)}
     {need.map(t=><p key={t.id}>等你决定 · {t.question||t.title}</p>)}
-    {done.map(t=><p key={t.id}>{name(t.who)} · {t.result||t.title}</p>)}
+    {done.map(t=><details key={t.id} className="go-receipt"><summary>{name(t.who)} · 查看提交内容</summary><Markdown text={t.result||t.title}/></details>)}
     {r.tasks.filter(t=>!t.who&&t.state==='open').map(t=><p key={t.id}>待认领 · {t.title}</p>)}
     {files.map(f=><button className="chip" key={f.id} onClick={()=>act('file',{room:r.id,file:f.id})}>下载 {f.name}</button>)}
   </div>
